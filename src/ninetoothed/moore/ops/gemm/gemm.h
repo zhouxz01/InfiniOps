@@ -68,17 +68,17 @@ class Operator<Gemm, Device::Type::kMoore, 9> : public Gemm {
         return false;
       }
     }
-    if (m == 1) {
-      return n >= 16 && n % 8 == 0;
+    if (m == 1 && n >= 32 && n % 16 == 0) {
+      return true;
     }
-    if (m < 2 || m > 16 || a.stride(0) < k || a.stride(0) % 16 != 0 ||
+    if (m < 1 || m > 16 || a.stride(0) < k || a.stride(0) % 16 != 0 ||
         y.stride(0) < n) {
       return false;
     }
     if (n >= 16 && n <= 64) {
       return true;
     }
-    return n >= 16384 && n <= 65536 && k % 64 == 0 && n % 64 == 0 &&
+    return m >= 2 && n >= 16384 && n <= 65536 && k % 64 == 0 && n % 64 == 0 &&
            y.stride(0) % 16 == 0;
   }
 
@@ -97,7 +97,7 @@ class Operator<Gemm, Device::Type::kMoore, 9> : public Gemm {
     const int64_t w_s0 = tb ? b.stride(0) : b.stride(1);
     const float alpha_val = alpha.value_or(alpha_);
 
-    if (m == 1) {
+    if (m == 1 && n >= 32 && n % 16 == 0) {
       const uint64_t grid = div_up(n, 4);
       launch_by_dtype<View>(::ninetoothed::moore::nt_moore_gemv_1stage_bf16,
                             ::ninetoothed::moore::nt_moore_gemv_1stage_fp16, a,

@@ -2,13 +2,11 @@
 
 Hardware rationale:
 1. `gemv_1stage`: single-stage BN=4, BK=512 (`num_warps=2`, 256 threads) FMA GEMV
-   for M=1 (N>=16, N%8==0) hitting 600-734 GB/s (78-95% of S4000 GDDR6 peak)
-   and rescuing narrow projections like N=24 (`in_proj_a/b`) from 1-CTA muBLAS
-   (133 us -> 23 us, 5.8x).
+   for M=1 (N>=32, N%16==0) hitting 600-734 GB/s (78-95% of S4000 GDDR6 peak).
 2. `gemm_narrow_n`: single-stage BM=2, BN=1, BK=512 (`num_warps=2`) FMA kernel
-   for 2<=M<=16, 16<=N<=64, K>=1024; parallelizes across (M/2)*N CTAs so
-   `in_proj_a/b` (16, 5120, 24) drops from 132 us to 27 us (4.9x) with zero
-   scratch and zero second launch.
+   for 1<=M<=16, 16<=N<=64, K>=1024; parallelizes across ceil(M/2)*N CTAs so
+   `in_proj_a/b` (M=1/16, K=5120, N=24) drops from 109-133 us to 22-23 us
+   (4.8-5.8x) with zero scratch and zero second launch.
 3. `gemm_skinny_wide`: single-stage BM=16, BN=64, BK=64 (`num_warps=2`,
    `en_wmma=True`) WMMA kernel for 2<=M<=16, N>=16384, K%64==0, beating muBLAS
    on `mlp_gateup` (372 us -> 322 us, 1.15x BF16 / 2.8x FP16) and `lm_head`.
@@ -217,7 +215,7 @@ def replace_moore_fast_specs(
                                 num_warps=2,
                                 num_stages=1,
                                 aligned_inputs=(0, 1, 2),
-                                divisible_by={4: 16, 5: 16},
+                                divisible_by={3: 16, 4: 16, 5: 16},
                             ),
                             KernelSpec(
                                 name=f"{prefix}_gemm_narrow_n_{suffix}",
