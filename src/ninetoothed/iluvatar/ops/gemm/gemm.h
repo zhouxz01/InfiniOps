@@ -32,22 +32,36 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
     if (a.ndim() != 2 || b.ndim() != 2 || y.ndim() != 2 ||
         !ninetoothed::all_on_device(Device::Type::kIluvatar, a, b, y) ||
         !ninetoothed::all_same_dtype(a, b, y) ||
-        !ninetoothed::all_aligned_16(a, b, y) ||
-        !ninetoothed::all_contiguous(a, y)) {
+        !ninetoothed::all_aligned_16(a, b, y) || a.stride(1) != 1 ||
+        y.stride(1) != 1) {
       return false;
     }
 
     const int64_t m = ninetoothed::dim(y, 0);
     const int64_t n = ninetoothed::dim(y, 1);
     const int64_t k = ninetoothed::dim(a, 1);
-    if (m != 1 || n <= 0 || k < 8192 || (k % 256) != 0) {
+    if (ninetoothed::dim(a, 0) != m) {
       return false;
     }
-    if (ninetoothed::dim(a, 0) != m ||
-        !is_row_major_n_by_k(b, n, k, trans_b.value_or(0))) {
+
+    const int tb = trans_b.value_or(0);
+    int64_t w_s0 = 0;
+    if (!extract_weight_stride(b, n, k, tb, w_s0) || (w_s0 % 16) != 0) {
       return false;
     }
-    return ninetoothed::is_bf16_or_fp16(a.dtype());
+
+    const bool ok_m1 = (m == 1 && k >= 1792 && (k % 256) == 0 && n >= 256);
+    const bool known_sme_k = (k == 1792 || k == 3584 || k == 9472);
+    const auto aligned_64 = [](const Tensor& t) {
+      return (reinterpret_cast<std::uintptr_t>(t.data()) % 64) == 0;
+    };
+    const int64_t min_skinny_n = (m == 32) ? 3584 : 2048;
+    const bool ok_skinny =
+        ((m == 16 || m == 32) && known_sme_k && n >= min_skinny_n &&
+         (n % 64) == 0 && a.stride(0) == k && w_s0 == k && y.stride(0) >= n &&
+         (y.stride(0) % 16) == 0 && aligned_64(a) && aligned_64(b) &&
+         aligned_64(y));
+    return ok_m1 || ok_skinny;
   }
 
   static bool supports(const Config& config, const Tensor a, const Tensor b,
@@ -58,31 +72,80 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
 
   void operator()(const Tensor a, const Tensor b, const std::optional<Tensor>,
                   std::optional<float> alpha, std::optional<float>,
-                  std::optional<int>, std::optional<int>,
+                  std::optional<int>, std::optional<int> trans_b,
                   Tensor y) const override {
     using View = ::ninetoothed::iluvatar::View;
     using Arg = ninetoothed::TritonArg<View>;
+    const int64_t m = ninetoothed::dim(y, 0);
     const int64_t n = ninetoothed::dim(y, 1);
     const int64_t k = ninetoothed::dim(a, 1);
+    const int64_t w_s0 =
+        (trans_b.value_or(0) != 0) ? b.stride(0) : b.stride(1);
     const float alpha_val = alpha.value_or(alpha_);
 
+    if (m == 1) {
+      ninetoothed::launch_by_dtype<View>(
+          ::ninetoothed::iluvatar::nt_iluvatar_gemv_1row_bf16,
+          ::ninetoothed::iluvatar::nt_iluvatar_gemv_1row_fp16, a,
+          static_cast<uint64_t>(n), stream_,
+          {Arg{a.data(), {n, k}, {0, 1}}, Arg{b.data(), {n, k}, {w_s0, 1}},
+           Arg{&alpha_val}, Arg{y.data(), {n, 1}, {1, 1}}});
+      return;
+    }
+
+    const int64_t k_tiles = k / 128;
+    const int64_t a_s0 = a.stride(0);
+    const int64_t y_s0 = y.stride(0);
+    ninetoothed::TritonKernelFn<View> bf16_fn = nullptr;
+    ninetoothed::TritonKernelFn<View> fp16_fn = nullptr;
+    if (m == 16) {
+      if (k == 1792) {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k1792_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k1792_fp16;
+      } else if (k == 3584) {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k3584_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k3584_fp16;
+      } else {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k9472_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m16_k9472_fp16;
+      }
+    } else {
+      if (k == 1792) {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k1792_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k1792_fp16;
+      } else if (k == 3584) {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k3584_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k3584_fp16;
+      } else {
+        bf16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k9472_bf16;
+        fp16_fn = ::ninetoothed::iluvatar::nt_iluvatar_gemm_m32_k9472_fp16;
+      }
+    }
+
     ninetoothed::launch_by_dtype<View>(
-        ::ninetoothed::iluvatar::nt_iluvatar_gemv_1row_bf16,
-        ::ninetoothed::iluvatar::nt_iluvatar_gemv_1row_fp16, a,
-        static_cast<uint64_t>(n), stream_,
-        {Arg{a.data(), {n, k}, {0, 1}}, Arg{b.data(), {n, k}, {k, 1}},
-         Arg{&alpha_val}, Arg{y.data(), {n, 1}, {1, 1}}});
+        bf16_fn, fp16_fn, a, static_cast<uint64_t>(n / 64), stream_,
+        {Arg{a.data(), {1, m, n}, {0, 0, 0}},
+         Arg{b.data(), {1, m, n}, {0, 0, 0}}, Arg{&k_tiles}, Arg{&a_s0},
+         Arg{&w_s0}, Arg{&alpha_val}, Arg{y.data(), {1, m, n}, {0, y_s0, 1}}});
   }
 
  private:
-  static bool is_row_major_n_by_k(const Tensor b, int64_t n, int64_t k,
-                                  int trans_b) {
+  static bool extract_weight_stride(const Tensor b, int64_t n, int64_t k,
+                                    int trans_b, int64_t& w_s0) {
     if (trans_b != 0) {
-      return ninetoothed::dim(b, 0) == n && ninetoothed::dim(b, 1) == k &&
-             b.stride(0) == k && b.stride(1) == 1;
+      if (ninetoothed::dim(b, 0) != n || ninetoothed::dim(b, 1) != k ||
+          b.stride(1) != 1 || b.stride(0) < k) {
+        return false;
+      }
+      w_s0 = b.stride(0);
+      return true;
     }
-    return ninetoothed::dim(b, 0) == k && ninetoothed::dim(b, 1) == n &&
-           b.stride(0) == 1 && b.stride(1) == k;
+    if (ninetoothed::dim(b, 0) != k || ninetoothed::dim(b, 1) != n ||
+        b.stride(0) != 1 || b.stride(1) < k) {
+      return false;
+    }
+    w_s0 = b.stride(1);
+    return true;
   }
 };
 

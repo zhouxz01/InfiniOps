@@ -142,6 +142,50 @@ OP_CONFIGS = (
 )
 
 
+_SME_STRIDE_RULES = (
+    ("gemm_m16_k1792_", 1792),
+    ("gemm_m16_k3584_", 3584),
+    ("gemm_m16_k9472_", 9472),
+    ("gemm_m32_k1792_", 1792),
+    ("gemm_m32_k3584_", 3584),
+    ("gemm_m32_k9472_", 9472),
+)
+
+
+class _IluvatarSmeExporter(iluvatar_aot._IluvatarAotExporter):
+    """CoreX AOT exporter enabling SME 128-bit DMA loads with exact strides."""
+
+    def __init__(self, corex_stride: int):
+        self._corex_stride = corex_stride
+
+    def _compile_options(self, num_warps, num_stages):
+        options = super()._compile_options(num_warps, num_stages)
+        options["use_sme"] = 1
+        return options
+
+    def _attributes(self, descriptor, arg_names, constants, divisible_symbols):
+        attrs = super()._attributes(
+            descriptor, arg_names, constants, divisible_symbols
+        )
+        stride_map = {0: self._corex_stride, 1: self._corex_stride}
+        for idx, name in enumerate(arg_names):
+            if name in ("a_s0", "w_s0"):
+                stride_map[idx] = self._corex_stride
+        attrs.arg_properties["tt.corex_stride"] = stride_map
+        attrs._init_slots()
+        return attrs
+
+
+def _export_iluvatar_tuned(artifact, directory, **kwargs):
+    kernel_name = iluvatar_aot._IluvatarAotExporter()._kernel_name(artifact)
+    for token, corex_stride in _SME_STRIDE_RULES:
+        if token in kernel_name:
+            return _IluvatarSmeExporter(corex_stride).export(
+                artifact, directory, **kwargs
+            )
+    return iluvatar_aot.export_iluvatar(artifact, directory, **kwargs)
+
+
 def main(argv: list[str]) -> None:
     if len(argv) != 2:
         raise SystemExit(f"Usage: `{argv[0]} <output-dir>`.")
@@ -163,7 +207,7 @@ def main(argv: list[str]) -> None:
         Path(argv[1]),
         platform="iluvatar",
         aot_module=iluvatar_aot,
-        exporter=iluvatar_aot.export_iluvatar,
+        exporter=_export_iluvatar_tuned,
         op_configs=OP_CONFIGS,
         build_script=Path(__file__),
         scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
