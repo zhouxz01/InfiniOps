@@ -51,8 +51,7 @@ class Operator<Gemm, Device::Type::kMoore, 9> : public Gemm {
     const int64_t m = dim(y, 0);
     const int64_t n = dim(y, 1);
     const int64_t k = dim(a, 1);
-    if (dim(a, 0) != m || m != 1 || k < 1024 || n < 32 || k % 16 != 0 ||
-        n % 16 != 0) {
+    if (dim(a, 0) != m || k < 1024 || k % 16 != 0) {
       return false;
     }
     if (a.stride(1) != 1 || y.stride(1) != 1) {
@@ -69,7 +68,18 @@ class Operator<Gemm, Device::Type::kMoore, 9> : public Gemm {
         return false;
       }
     }
-    return true;
+    if (m == 1) {
+      return n >= 16 && n % 8 == 0;
+    }
+    if (m < 2 || m > 16 || a.stride(0) < k || a.stride(0) % 16 != 0 ||
+        y.stride(0) < n) {
+      return false;
+    }
+    if (n >= 16 && n <= 64) {
+      return true;
+    }
+    return n >= 16384 && n <= 65536 && k % 64 == 0 && n % 64 == 0 &&
+           y.stride(0) % 16 == 0;
   }
 
   void operator()(const Tensor a, const Tensor b, const std::optional<Tensor>,
@@ -81,18 +91,43 @@ class Operator<Gemm, Device::Type::kMoore, 9> : public Gemm {
     using Arg = TritonArg<View>;
 
     const bool tb = static_cast<bool>(trans_b.value_or(trans_b_));
+    const int64_t m = dim(y, 0);
     const int64_t n = dim(y, 1);
     const int64_t k = dim(a, 1);
     const int64_t w_s0 = tb ? b.stride(0) : b.stride(1);
     const float alpha_val = alpha.value_or(alpha_);
-    const uint64_t grid = div_up(n, 4);
 
-    launch_by_dtype<View>(::ninetoothed::moore::nt_moore_gemv_1stage_bf16,
-                          ::ninetoothed::moore::nt_moore_gemv_1stage_fp16, a,
-                          grid, stream_,
-                          {ptr_arg<View>(a.data()), ptr_arg<View>(b.data()),
-                           ptr_arg<View>(y.data()), Arg{&n}, Arg{&k},
-                           Arg{&w_s0}, Arg{&alpha_val}});
+    if (m == 1) {
+      const uint64_t grid = div_up(n, 4);
+      launch_by_dtype<View>(::ninetoothed::moore::nt_moore_gemv_1stage_bf16,
+                            ::ninetoothed::moore::nt_moore_gemv_1stage_fp16, a,
+                            grid, stream_,
+                            {ptr_arg<View>(a.data()), ptr_arg<View>(b.data()),
+                             ptr_arg<View>(y.data()), Arg{&n}, Arg{&k},
+                             Arg{&w_s0}, Arg{&alpha_val}});
+      return;
+    }
+
+    const int64_t a_s0 = a.stride(0);
+    const int64_t o_s0 = y.stride(0);
+    if (n <= 64) {
+      const uint64_t grid = div_up(m, 2) * static_cast<uint64_t>(n);
+      launch_by_dtype<View>(
+          ::ninetoothed::moore::nt_moore_gemm_narrow_n_bf16,
+          ::ninetoothed::moore::nt_moore_gemm_narrow_n_fp16, a, grid, stream_,
+          {ptr_arg<View>(a.data()), ptr_arg<View>(b.data()),
+           ptr_arg<View>(y.data()), Arg{&m}, Arg{&n}, Arg{&k}, Arg{&a_s0},
+           Arg{&w_s0}, Arg{&o_s0}, Arg{&alpha_val}});
+      return;
+    }
+
+    const uint64_t grid = div_up(n, 64);
+    launch_by_dtype<View>(
+        ::ninetoothed::moore::nt_moore_gemm_skinny_wide_bf16,
+        ::ninetoothed::moore::nt_moore_gemm_skinny_wide_fp16, a, grid, stream_,
+        {ptr_arg<View>(a.data()), ptr_arg<View>(b.data()),
+         ptr_arg<View>(y.data()), Arg{&m}, Arg{&n}, Arg{&k}, Arg{&a_s0},
+         Arg{&w_s0}, Arg{&o_s0}, Arg{&alpha_val}});
   }
 };
 

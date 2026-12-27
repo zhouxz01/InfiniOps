@@ -53,6 +53,22 @@ MOORE_KERNEL_OVERRIDES = {
     },
     **{f"gdn_gating_{dtype}": {"num_warps": 2} for dtype in ("bf16", "fp16")},
     **{
+        f"recurrent_gdr_{dtype}": {
+            "num_warps": 1,
+            "num_stages": 1,
+            "extra_export_kwargs": {"en_wmma": False},
+        }
+        for dtype in ("bf16", "fp16")
+    },
+    **{
+        f"gemm_skinny_wide_{dtype}": {
+            "num_warps": 2,
+            "num_stages": 1,
+            "extra_export_kwargs": {"en_wmma": True},
+        }
+        for dtype in ("bf16", "fp16")
+    },
+    **{
         f"prefill_hd256_{dtype}": {
             "num_warps": 4,
             "num_stages": 1,
