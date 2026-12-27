@@ -53,13 +53,37 @@ struct ScratchBackend {
 """
 
 
-def _expr_uses_target(node: ast.AST, targets: tuple[str, ...]) -> bool:
-    for child in ast.walk(node):
-        if isinstance(child, ast.Name):
+def _collect_pointer_aliases(tree: ast.AST, targets: tuple[str, ...]) -> set[str]:
+    """Trace SSA pointer arithmetic variables derived from `targets`."""
+    derived: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
             for target in targets:
-                if child.id == target or child.id.startswith(f"{target}_"):
-                    return True
-    return False
+                if node.id == target or node.id.startswith(f"{target}_"):
+                    derived.add(node.id)
+    assigns: list[tuple[str, ast.AST]] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, (ast.Name, ast.BinOp))
+        ):
+            assigns.append((node.targets[0].id, node.value))
+    changed = True
+    while changed:
+        changed = False
+        for dst, val in assigns:
+            if dst in derived:
+                continue
+            if any(isinstance(c, ast.Name) and c.id in derived for c in ast.walk(val)):
+                derived.add(dst)
+                changed = True
+    return derived
+
+
+def _expr_uses_derived(node: ast.AST, derived: set[str]) -> bool:
+    return any(isinstance(c, ast.Name) and c.id in derived for c in ast.walk(node))
 
 
 class _HygonCgAotExporter(hygon_aot._HygonAotExporter):
@@ -71,6 +95,7 @@ class _HygonCgAotExporter(hygon_aot._HygonAotExporter):
     def _kernel_source(self, artifact):
         source = super()._kernel_source(artifact)
         tree = ast.parse(source)
+        derived = _collect_pointer_aliases(tree, self._target_tensors)
         patched = 0
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -83,9 +108,7 @@ class _HygonCgAotExporter(hygon_aot._HygonAotExporter):
                 and func.value.id == "tl"
             ):
                 continue
-            if not node.args or not _expr_uses_target(
-                node.args[0], self._target_tensors
-            ):
+            if not node.args or not _expr_uses_derived(node.args[0], derived):
                 continue
             if any(kw.arg == "cache_modifier" for kw in node.keywords):
                 continue

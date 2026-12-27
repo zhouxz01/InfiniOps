@@ -9,8 +9,10 @@ without modifying shared `src/ninetoothed/ops/`:
      for M=1 narrow projections (`1 <= N <= 64`, `K % 1024 == 0`, e.g. GDN
      `in_proj_a/b` `N=24`, eliminating slow rocBLAS GSU4+PostGSU dispatch).
   3. Split-D128 coalesced `decode_split_hd256_s{4,8,16}` (BN=32, nw=2, ns=1)
-     with NaN-safe V tail masking and bounds-safe page lookup.
-  4. Low-register `recurrent_gdr` (DV=16, nw=1, ns=1; 8 blocks/head).
+     with NaN-safe V tail masking and `num_blocks`-guarded page lookup.
+  4. Low-register `recurrent_gdr` (DV=16, nw=1, ns=1; 8 blocks/head) with
+     `pool_size`-guarded slot bounds matching native invalid-slot zeroing.
+  5. Filter unused `vision_dense_hd128_{bf16,fp16}` (kEnableVisionHd72=false).
 """
 
 from dataclasses import replace
@@ -98,6 +100,52 @@ def gemv_narrow_app(a, w, out, n_dim, k_tiles, w_s0_tiles, alpha):
     ntl.store(out.source.data_ptr() + pid, val, n_valid)
 
 
+def decode_split_hd256_d128_layout(
+    query,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    partial_out,
+    lse_out,
+    table_pitch,
+    num_heads,
+    num_kv_heads,
+    q_s0,
+    q_s2,
+    k_s0,
+    k_s1,
+    k_s2,
+    v_s0,
+    v_s1,
+    v_s2,
+    scale,
+    num_blocks,
+):
+    return (
+        query.tile((1,)),
+        k_cache.tile((1,)),
+        v_cache.tile((1,)),
+        block_table.tile((1,)),
+        cache_seqlens.tile((1,)),
+        partial_out.tile((1,)),
+        lse_out.tile((1,)),
+        table_pitch,
+        num_heads,
+        num_kv_heads,
+        q_s0,
+        q_s2,
+        k_s0,
+        k_s1,
+        k_s2,
+        v_s0,
+        v_s1,
+        v_s2,
+        scale,
+        num_blocks,
+    )
+
+
 def _decode_split_hd256_d128_body(
     query,
     k_cache,
@@ -118,6 +166,7 @@ def _decode_split_hd256_d128_body(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
     num_splits,
     num_splits_minus_1,
 ):
@@ -154,27 +203,30 @@ def _decode_split_hd256_d128_body(
         page_id = ntl.load(
             block_table.source.data_ptr() + batch_idx * table_pitch + page_idx
         ).to(ntl.int64)
+        page_valid = (page_id >= 0) & (page_id < num_blocks)
+        safe_page_id = ntl.where(page_valid, page_id, 0)
         in_page = pos % 256
         k_base = (
             k_cache.source.data_ptr()
-            + page_id * k_s0
+            + safe_page_id * k_s0
             + (in_page + cols[:, None]) * k_s1
             + kv_head * k_s2
         )
         v_base = (
             v_cache.source.data_ptr()
-            + page_id * v_s0
+            + safe_page_id * v_s0
             + (in_page + cols[:, None]) * v_s1
             + kv_head * v_s2
         )
+        kv_mask = page_valid & ((pos + cols[:, None]) < length)
 
-        k0 = ntl.load(k_base + d128[None, :])
-        k1 = ntl.load(k_base + 128 + d128[None, :])
+        k0 = ntl.load(k_base + d128[None, :], kv_mask, 0.0)
+        k1 = ntl.load(k_base + 128 + d128[None, :], kv_mask, 0.0)
         score = (
             ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))
         ) * scale
 
-        valid = (pos + cols[None, :]) < length
+        valid = page_valid & ((pos + cols[None, :]) < length)
         score = ntl.where(valid, score, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -185,11 +237,8 @@ def _decode_split_hd256_d128_body(
         alpha = ntl.exp2((peak - maximum) * 1.44269504089)
         p_cast = prob.to(query.dtype)
 
-        valid_v = (pos + cols[:, None]) < length
-        v0 = ntl.where(valid_v, ntl.load(v_base + d128[None, :]), 0.0).to(query.dtype)
-        v1 = ntl.where(valid_v, ntl.load(v_base + 128 + d128[None, :]), 0.0).to(
-            query.dtype
-        )
+        v0 = ntl.load(v_base + d128[None, :], kv_mask, 0.0).to(query.dtype)
+        v1 = ntl.load(v_base + 128 + d128[None, :], kv_mask, 0.0).to(query.dtype)
         acc0 = acc0 * alpha[:, None] + ntl.dot(p_cast, v0)
         acc1 = acc1 * alpha[:, None] + ntl.dot(p_cast, v1)
         den = den * alpha + ntl.sum(prob, 1)
@@ -239,6 +288,7 @@ def decode_split_hd256_s4_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -260,6 +310,7 @@ def decode_split_hd256_s4_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         4,
         3,
     )
@@ -285,6 +336,7 @@ def decode_split_hd256_s8_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -306,6 +358,7 @@ def decode_split_hd256_s8_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         8,
         7,
     )
@@ -331,6 +384,7 @@ def decode_split_hd256_s16_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -352,8 +406,65 @@ def decode_split_hd256_s16_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         16,
         15,
+    )
+
+
+def recurrent_gdr_dv16_layout(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    state,
+    init_idx,
+    final_idx,
+    out,
+    hv,
+    group_ratio,
+    q_s0,
+    q_s2,
+    k_s0,
+    k_s2,
+    v_s0,
+    v_s2,
+    g_s0,
+    g_s2,
+    b_s0,
+    b_s2,
+    o_s0,
+    o_s2,
+    use_l2norm,
+    pool_size,
+):
+    return (
+        q.tile((1,)),
+        k.tile((1,)),
+        v.tile((1,)),
+        g.tile((1,)),
+        beta.tile((1,)),
+        state.tile((1,)),
+        init_idx.tile((1,)),
+        final_idx.tile((1,)),
+        out.tile((1,)),
+        hv,
+        group_ratio,
+        q_s0,
+        q_s2,
+        k_s0,
+        k_s2,
+        v_s0,
+        v_s2,
+        g_s0,
+        g_s2,
+        b_s0,
+        b_s2,
+        o_s0,
+        o_s2,
+        use_l2norm,
+        pool_size,
     )
 
 
@@ -382,6 +493,7 @@ def recurrent_gdr_dv16_app(
     o_s0,
     o_s2,
     use_l2norm,
+    pool_size,
 ):
     pid = ntl.program_id(0)
     dv_blk = pid % 8
@@ -393,44 +505,52 @@ def recurrent_gdr_dv16_app(
     dk = ntl.arange(0, 128)
     dv = dv_blk * 16 + ntl.arange(0, 16)
 
-    q_vec = ntl.load(q.source.data_ptr() + req * q_s0 + head_k * q_s2 + dk).to(
-        ntl.float32
-    )
-    k_vec = ntl.load(k.source.data_ptr() + req * k_s0 + head_k * k_s2 + dk).to(
-        ntl.float32
-    )
-    if use_l2norm != 0:
-        q_vec = q_vec * ntl.rsqrt(ntl.sum(q_vec * q_vec, 0) + 1e-6)
-        k_vec = k_vec * ntl.rsqrt(ntl.sum(k_vec * k_vec, 0) + 1e-6)
-    q_vec = q_vec * 0.08838834764831845
-
-    v_tile = ntl.load(v.source.data_ptr() + req * v_s0 + head_v * v_s2 + dv).to(
-        ntl.float32
-    )
-    g_val = ntl.load(g.source.data_ptr() + req * g_s0 + head_v * g_s2).to(ntl.float32)
-    beta_val = ntl.load(beta.source.data_ptr() + req * b_s0 + head_v * b_s2).to(
-        ntl.float32
-    )
-
     rslot = ntl.load(init_idx.source.data_ptr() + req).to(ntl.int64)
     wslot = ntl.load(final_idx.source.data_ptr() + req).to(ntl.int64)
+    slot_valid = (rslot >= 0) & (rslot < pool_size) & (wslot >= 0) & (wslot < pool_size)
+    if slot_valid:
+        q_vec = ntl.load(q.source.data_ptr() + req * q_s0 + head_k * q_s2 + dk).to(
+            ntl.float32
+        )
+        k_vec = ntl.load(k.source.data_ptr() + req * k_s0 + head_k * k_s2 + dk).to(
+            ntl.float32
+        )
+        if use_l2norm != 0:
+            q_vec = q_vec * ntl.rsqrt(ntl.sum(q_vec * q_vec, 0) + 1e-6)
+            k_vec = k_vec * ntl.rsqrt(ntl.sum(k_vec * k_vec, 0) + 1e-6)
+        q_vec = q_vec * 0.08838834764831845
 
-    r_base = ((rslot * hv + head_v) * 128 + dv[:, None]) * 128 + dk[None, :]
-    s_tile = ntl.load(state.source.data_ptr() + r_base).to(ntl.float32)
+        v_tile = ntl.load(v.source.data_ptr() + req * v_s0 + head_v * v_s2 + dv).to(
+            ntl.float32
+        )
+        g_val = ntl.load(g.source.data_ptr() + req * g_s0 + head_v * g_s2).to(
+            ntl.float32
+        )
+        beta_val = ntl.load(beta.source.data_ptr() + req * b_s0 + head_v * b_s2).to(
+            ntl.float32
+        )
 
-    s_tile = s_tile * ntl.exp(g_val)
-    sk = ntl.sum(s_tile * k_vec[None, :], 1)
-    v_new = beta_val * (v_tile - sk)
-    s_tile = s_tile + v_new[:, None] * k_vec[None, :]
+        r_base = ((rslot * hv + head_v) * 128 + dv[:, None]) * 128 + dk[None, :]
+        s_tile = ntl.load(state.source.data_ptr() + r_base).to(ntl.float32)
 
-    w_base = ((wslot * hv + head_v) * 128 + dv[:, None]) * 128 + dk[None, :]
-    ntl.store(state.source.data_ptr() + w_base, s_tile.to(state.dtype))
+        s_tile = s_tile * ntl.exp(g_val)
+        sk = ntl.sum(s_tile * k_vec[None, :], 1)
+        v_new = beta_val * (v_tile - sk)
+        s_tile = s_tile + v_new[:, None] * k_vec[None, :]
 
-    o_tile = ntl.sum(s_tile * q_vec[None, :], 1)
-    ntl.store(
-        out.source.data_ptr() + req * o_s0 + head_v * o_s2 + dv,
-        o_tile.to(out.dtype),
-    )
+        w_base = ((wslot * hv + head_v) * 128 + dv[:, None]) * 128 + dk[None, :]
+        ntl.store(state.source.data_ptr() + w_base, s_tile.to(state.dtype))
+
+        o_tile = ntl.sum(s_tile * q_vec[None, :], 1)
+        ntl.store(
+            out.source.data_ptr() + req * o_s0 + head_v * o_s2 + dv,
+            o_tile.to(out.dtype),
+        )
+    else:
+        ntl.store(
+            out.source.data_ptr() + req * o_s0 + head_v * o_s2 + dv,
+            ntl.zeros((16,), dtype=ntl.float32).to(out.dtype),
+        )
 
 
 _DECODE_SPLIT_APPS = {
@@ -498,11 +618,16 @@ def transform_hygon_specs(
                     )
             continue
 
+        if spec.name.startswith(f"{prefix}_vision_dense_hd128_"):
+            continue
+
         if spec.name.startswith(f"{prefix}_recurrent_gdr_"):
             out.append(
                 replace(
                     spec,
+                    layout=recurrent_gdr_dv16_layout,
                     application=recurrent_gdr_dv16_app,
+                    tensors=(*spec.tensors, _s64()),
                     num_warps=1,
                     num_stages=1,
                 )
@@ -512,7 +637,16 @@ def transform_hygon_specs(
         replaced_fa = False
         for splits, app in _DECODE_SPLIT_APPS.items():
             if spec.name.startswith(f"{prefix}_decode_split_hd256_s{splits}_"):
-                out.append(replace(spec, application=app, num_warps=2, num_stages=1))
+                out.append(
+                    replace(
+                        spec,
+                        layout=decode_split_hd256_d128_layout,
+                        application=app,
+                        tensors=(*spec.tensors, _s64()),
+                        num_warps=2,
+                        num_stages=1,
+                    )
+                )
                 replaced_fa = True
                 break
         if replaced_fa:
