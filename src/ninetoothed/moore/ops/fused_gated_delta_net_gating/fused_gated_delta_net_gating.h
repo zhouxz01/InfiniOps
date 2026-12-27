@@ -2,6 +2,7 @@
 #define INFINI_OPS_NINETOOTHED_MOORE_OPS_FUSED_GATED_DELTA_NET_GATING_H_
 
 #include <cstdint>
+#include <stdexcept>
 
 #include "moore_kernels.hpp"
 #include "ninetoothed/ops/fused_gated_delta_net_gating/dispatch.h"
@@ -19,7 +20,7 @@ struct MooreFusedGatedDeltaNetGatingBackend {
       ::ninetoothed::moore::nt_moore_gdn_gating_fp16;
 };
 
-inline bool is_dense_linear(const Tensor& tensor) {
+inline bool dense_strides(const Tensor& tensor) {
   if (tensor.IsContiguous()) {
     return true;
   }
@@ -36,6 +37,21 @@ inline bool is_dense_linear(const Tensor& tensor) {
   return true;
 }
 
+inline bool is_dense_linear(const Tensor& A_log, const Tensor& a,
+                            const Tensor& b, const Tensor& dt_bias,
+                            const Tensor& g, const Tensor& beta_output) {
+  // Native fallback only asserts this contract in debug builds.
+  if (a.ndim() != 3 || b.shape() != a.shape() || g.shape() != a.shape() ||
+      beta_output.shape() != a.shape() || A_log.ndim() != 1 ||
+      dt_bias.ndim() != 1 || A_log.size(0) != a.size(2) ||
+      dt_bias.size(0) != a.size(2)) {
+    throw std::invalid_argument(
+        "Gating requires matching [B,T,H] tensors and [H] parameters");
+  }
+  return dense_strides(a) && dense_strides(b) && dense_strides(g) &&
+         dense_strides(beta_output);
+}
+
 }  // namespace detail
 
 template <>
@@ -49,15 +65,13 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kMoore, 9>
   static bool supports(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias, float,
                        float, Tensor g, Tensor beta_output) {
     using namespace triton_aot;
-    return all_on_device(Device::Type::kMoore, a, b, A_log, dt_bias, g,
+    return detail::is_dense_linear(A_log, a, b, dt_bias, g, beta_output) &&
+           all_on_device(Device::Type::kMoore, a, b, A_log, dt_bias, g,
                          beta_output) &&
            all_same_dtype(a, b, A_log, dt_bias) &&
            g.dtype() == DataType::kFloat32 &&
-           beta_output.dtype() == DataType::kFloat32 && a.ndim() == 3 &&
-           b.ndim() == 3 && g.ndim() == 3 && beta_output.ndim() == 3 &&
-           A_log.IsContiguous() && dt_bias.IsContiguous() &&
-           detail::is_dense_linear(a) && detail::is_dense_linear(b) &&
-           detail::is_dense_linear(g) && detail::is_dense_linear(beta_output) &&
+           beta_output.dtype() == DataType::kFloat32 && A_log.IsContiguous() &&
+           dt_bias.IsContiguous() &&
            all_aligned_16(A_log, a, b, dt_bias, g, beta_output) &&
            a.numel() > 0;
   }
