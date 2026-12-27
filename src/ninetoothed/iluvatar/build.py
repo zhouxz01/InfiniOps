@@ -164,9 +164,7 @@ class _IluvatarSmeExporter(iluvatar_aot._IluvatarAotExporter):
         return options
 
     def _attributes(self, descriptor, arg_names, constants, divisible_symbols):
-        attrs = super()._attributes(
-            descriptor, arg_names, constants, divisible_symbols
-        )
+        attrs = super()._attributes(descriptor, arg_names, constants, divisible_symbols)
         stride_map = {0: self._corex_stride, 1: self._corex_stride}
         for idx, name in enumerate(arg_names):
             if name in ("a_s0", "w_s0"):
@@ -195,13 +193,26 @@ def main(argv: list[str]) -> None:
         sys.path.insert(0, str(nt_root))
     import triton_builder
 
-    gemm_recipe_path = Path(__file__).resolve().parent / "ops" / "gemm" / "recipe.py"
+    ops = Path(__file__).resolve().parent / "ops"
+    gemm_recipe_path = ops / "gemm" / "recipe.py"
+    prefill_path = ops / "flash_attn_varlen_func" / "recipe.py"
+    decode_path = ops / "flash_attn_with_kvcache" / "recipe.py"
 
-    def _append_local_gemm(specs, prefix, dtypes):
+    def _tune_specs(specs, prefix, dtypes):
         gemm_mod = triton_builder.load_recipe_file(
             gemm_recipe_path, "_infiniops_nt_iluvatar_gemm"
         )
-        return [*specs, *gemm_mod.kernel_specs(prefix, dtypes)]
+        prefill = triton_builder.load_recipe_file(
+            prefill_path, "_infiniops_nt_iluvatar_prefill"
+        )
+        decode = triton_builder.load_recipe_file(
+            decode_path, "_infiniops_nt_iluvatar_decode"
+        )
+        tuned = [
+            decode.guarded_decode(prefill.guarded_prefill(spec, prefix), prefix)
+            for spec in specs
+        ]
+        return [*tuned, *gemm_mod.kernel_specs(prefix, dtypes)]
 
     triton_builder.build_platform(
         Path(argv[1]),
@@ -211,8 +222,8 @@ def main(argv: list[str]) -> None:
         op_configs=OP_CONFIGS,
         build_script=Path(__file__),
         scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
-        spec_transform=_append_local_gemm,
-        extra_watched=(gemm_recipe_path,),
+        spec_transform=_tune_specs,
+        extra_watched=(gemm_recipe_path, prefill_path, decode_path),
     )
 
 

@@ -61,12 +61,12 @@ def _make_skinny_layout(bm: int):
     return _layout
 
 
-def _gemm_m16_app(a, w, k_tiles, a_s0, w_s0, alpha, out):
+def _skinny_body(a, w, k_tiles, a_s0, w_s0, alpha, out, bm):
     pid = ntl.program_id(0)
-    ms = ntl.arange(0, 16)
+    ms = ntl.arange(0, bm)
     ns = pid * 64 + ntl.arange(0, 64)
     ks = ntl.arange(0, 128)
-    acc = ntl.zeros((16, 64), dtype=ntl.float32)
+    acc = ntl.zeros((bm, 64), dtype=ntl.float32)
     a_base = a.source.data_ptr() + ms[:, None] * a_s0
     w_base = w.source.data_ptr() + ns[None, :] * w_s0
     for tile_idx in range(0, k_tiles):
@@ -75,22 +75,14 @@ def _gemm_m16_app(a, w, k_tiles, a_s0, w_s0, alpha, out):
         w_t = ntl.load(w_base + ko[:, None])
         acc = acc + ntl.dot(a_tile, w_t)
     out = (acc * alpha).to(out.dtype)
+
+
+def _gemm_m16_app(a, w, k_tiles, a_s0, w_s0, alpha, out):
+    _skinny_body(a, w, k_tiles, a_s0, w_s0, alpha, out, 16)
 
 
 def _gemm_m32_app(a, w, k_tiles, a_s0, w_s0, alpha, out):
-    pid = ntl.program_id(0)
-    ms = ntl.arange(0, 32)
-    ns = pid * 64 + ntl.arange(0, 64)
-    ks = ntl.arange(0, 128)
-    acc = ntl.zeros((32, 64), dtype=ntl.float32)
-    a_base = a.source.data_ptr() + ms[:, None] * a_s0
-    w_base = w.source.data_ptr() + ns[None, :] * w_s0
-    for tile_idx in range(0, k_tiles):
-        ko = tile_idx * 128 + ks
-        a_tile = ntl.load(a_base + ko[None, :])
-        w_t = ntl.load(w_base + ko[:, None])
-        acc = acc + ntl.dot(a_tile, w_t)
-    out = (acc * alpha).to(out.dtype)
+    _skinny_body(a, w, k_tiles, a_s0, w_s0, alpha, out, 32)
 
 
 def kernel_specs(prefix: str, dtypes) -> list[KernelSpec]:

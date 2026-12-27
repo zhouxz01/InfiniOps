@@ -6,6 +6,8 @@
 
 #include "base/gemm.h"
 #include "iluvatar_kernels.hpp"
+#include "native/cuda/iluvatar/ops/gemm/cublas.h"
+#include "ninetoothed/iluvatar/sme.hpp"
 #include "ninetoothed/triton_views.hpp"
 
 namespace infini::ops {
@@ -52,15 +54,11 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
 
     const bool ok_m1 = (m == 1 && k >= 1792 && (k % 256) == 0 && n >= 256);
     const bool known_sme_k = (k == 1792 || k == 3584 || k == 9472);
-    const auto aligned_64 = [](const Tensor& t) {
-      return (reinterpret_cast<std::uintptr_t>(t.data()) % 64) == 0;
-    };
     const int64_t min_skinny_n = (m == 32) ? 3584 : 2048;
     const bool ok_skinny =
         ((m == 16 || m == 32) && known_sme_k && n >= min_skinny_n &&
          (n % 64) == 0 && a.stride(0) == k && w_s0 == k && y.stride(0) >= n &&
-         (y.stride(0) % 16) == 0 && aligned_64(a) && aligned_64(b) &&
-         aligned_64(y));
+         (y.stride(0) % 16) == 0);
     return ok_m1 || ok_skinny;
   }
 
@@ -80,8 +78,15 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
     const int64_t n = ninetoothed::dim(y, 1);
     const int64_t k = ninetoothed::dim(a, 1);
     const int64_t w_s0 =
-        (trans_b.value_or(0) != 0) ? b.stride(0) : b.stride(1);
+        (trans_b.value_or(trans_b_) != 0) ? b.stride(0) : b.stride(1);
     const float alpha_val = alpha.value_or(alpha_);
+    if (m != 1 && !iluvatar::sme_aligned(a, b, y)) {
+      return iluvatar::launch_native<Gemm>(
+          stream_, a, b, std::optional<Tensor>{},
+          std::optional<float>{alpha_val}, std::optional<float>{0.f},
+          std::optional<int>{0}, std::optional<int>{trans_b.value_or(trans_b_)},
+          y);
+    }
 
     if (m == 1) {
       ninetoothed::launch_by_dtype<View>(
