@@ -52,6 +52,10 @@ def main(argv):
 
     import triton_builder
 
+    def _drop_unused_skinny_gemm(specs, prefix, _dtypes):
+        skinny_prefix = f"{prefix}_skinny_gemm_splitk_"
+        return [s for s in specs if not s.name.startswith(skinny_prefix)]
+
     triton_builder.build_platform(
         Path(argv[1]),
         platform="hygon",
@@ -60,6 +64,7 @@ def main(argv):
         op_names=HYGON_OPS,
         build_script=Path(__file__),
         scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
+        spec_transform=_drop_unused_skinny_gemm,
     )
 
 

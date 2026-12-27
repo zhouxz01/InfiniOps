@@ -28,14 +28,6 @@ struct HygonGemmBackend {
       ::ninetoothed::hygon::nt_hygon_gemv_splitk_s8_bf16;
   static constexpr auto kGemv8Fp16 =
       ::ninetoothed::hygon::nt_hygon_gemv_splitk_s8_fp16;
-  static constexpr auto kSkinny4Bf16 =
-      ::ninetoothed::hygon::nt_hygon_skinny_gemm_splitk_s4_bf16;
-  static constexpr auto kSkinny4Fp16 =
-      ::ninetoothed::hygon::nt_hygon_skinny_gemm_splitk_s4_fp16;
-  static constexpr auto kSkinny8Bf16 =
-      ::ninetoothed::hygon::nt_hygon_skinny_gemm_splitk_s8_bf16;
-  static constexpr auto kSkinny8Fp16 =
-      ::ninetoothed::hygon::nt_hygon_skinny_gemm_splitk_s8_fp16;
   static constexpr auto kReduce4Bf16 =
       ::ninetoothed::hygon::nt_hygon_gemm_reduce_s4_bf16;
   static constexpr auto kReduce4Fp16 =

@@ -84,7 +84,6 @@ class GemmDispatch : public Gemm {
     const int64_t m = dim(y, 0);
     const int64_t n = dim(y, 1);
     const int64_t k = dim(a, 1);
-    const int64_t a_s0 = a.stride(0);
     const int64_t w_s0 = tb ? b.stride(0) : b.stride(1);
     const int64_t y_s0 = y.stride(0);
     const float alpha_val = alpha.value_or(alpha_);
@@ -106,7 +105,8 @@ class GemmDispatch : public Gemm {
           k_bf16, k_fp16, a, grid, stream_,
           {ptr_arg<View>(a.data()), ptr_arg<View>(b.data()),
            ptr_arg<View>(partial), Arg{&n}, Arg{&k}, Arg{&w_s0}});
-    } else {
+    } else if constexpr (Backend::kMaxM > 1) {
+      const int64_t a_s0 = a.stride(0);
       const uint64_t grid = div_up(n, 64) * static_cast<uint64_t>(splits);
       const auto k_bf16 =
           use_s8 ? Backend::kSkinny8Bf16 : Backend::kSkinny4Bf16;

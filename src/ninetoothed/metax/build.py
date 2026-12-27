@@ -17,7 +17,6 @@ METAX_OPS = (
     "silu",
     "mul",
     "flash_attn_with_kvcache",
-    "gemm",
 )
 
 _SCRATCH_BACKEND_CPP = """
