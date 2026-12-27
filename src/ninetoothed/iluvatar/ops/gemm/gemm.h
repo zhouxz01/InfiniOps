@@ -6,6 +6,8 @@
 
 #include "base/gemm.h"
 #include "iluvatar_kernels.hpp"
+#include "native/cuda/iluvatar/ops/gemm/cublas.h"
+#include "ninetoothed/iluvatar/sme.hpp"
 #include "ninetoothed/triton_views.hpp"
 
 namespace infini::ops {
@@ -16,7 +18,8 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
   using Gemm::Gemm;
   using Gemm::operator();
 
-  bool capture_safe() const override { return true; }
+  // A rebound skinny GEMM may require an uncaptured native BLAS handle.
+  bool capture_safe() const override { return m_ == 1; }
 
   static bool supports(const Config& config, const Tensor a, const Tensor b,
                        Tensor y) {
@@ -56,15 +59,10 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
     }
 
     const bool ok_m1 = (m == 1 && k >= 1536 && k % 256 == 0 && n >= 256);
-    const bool known_m16_k =
-        (k == 1024 || k == 1536 || k == 4352 || k == 5120);
-    const auto aligned_64 = [](const Tensor& t) {
-      return (reinterpret_cast<std::uintptr_t>(t.data()) % 64) == 0;
-    };
-    const bool ok_m16 = (m == 16 && known_m16_k && n >= 2048 && n % 64 == 0 &&
-                         a.stride(0) == k && y.stride(0) >= n &&
-                         y.stride(0) % 16 == 0 && aligned_64(a) &&
-                         aligned_64(b) && aligned_64(y));
+    const bool known_m16_k = (k == 1024 || k == 1536 || k == 4352 || k == 5120);
+    const bool ok_m16 =
+        (m == 16 && known_m16_k && n >= 2048 && n % 64 == 0 &&
+         a.stride(0) == k && y.stride(0) >= n && y.stride(0) % 16 == 0);
     if (!ok_m1 && !ok_m16) {
       return false;
     }
@@ -102,6 +100,13 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
     const int64_t k = triton_aot::dim(a, 1);
     const int64_t w_s0 = tb ? b.stride(0) : b.stride(1);
     const float alpha_val = alpha.value_or(alpha_);
+    if (m != 1 && !iluvatar::sme_aligned(a, b, y)) {
+      return iluvatar::launch_native<Gemm>(
+          stream_, a, b, std::optional<Tensor>{},
+          std::optional<float>{alpha_val}, std::optional<float>{0.f},
+          std::optional<int>{0}, std::optional<int>{trans_b.value_or(trans_b_)},
+          y);
+    }
 
     if (m == 16) {
       const int64_t a_s0 = a.stride(0);
@@ -122,8 +127,8 @@ class Operator<Gemm, Device::Type::kIluvatar, 9> : public Gemm {
           bf16_fn, fp16_fn, a, static_cast<uint64_t>(n / 64), stream_,
           {triton_aot::ptr_arg<View>(a.data()),
            triton_aot::ptr_arg<View>(b.data()),
-           triton_aot::ptr_arg<View>(y.data()), Arg{&k}, Arg{&a_s0},
-           Arg{&w_s0}, Arg{&y_s0}, Arg{&alpha_val}});
+           triton_aot::ptr_arg<View>(y.data()), Arg{&k}, Arg{&a_s0}, Arg{&w_s0},
+           Arg{&y_s0}, Arg{&alpha_val}});
       return;
     }
 

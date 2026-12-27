@@ -14,7 +14,6 @@ ILUVATAR_OPS = (
     "upsample_bilinear2d",
     "fused_add_rms_norm",
     "rms_norm",
-    "silu_and_mul",
     "silu",
     "mul",
     "flash_attn_varlen_func",
@@ -28,7 +27,7 @@ ILUVATAR_KERNEL_OVERRIDES = {
 }
 
 # Exact CoreX MR(71) SME 128-bit buffer-descriptor row strides (elements) for
-# kernels whose C++ supports() contract enforces exact stride & 64B alignment.
+# kernels whose C++ dispatch enforces exact strides and checks 64B alignment at launch.
 _SME_STRIDE_RULES = (
     ("gemm_m16_k1024_", {0: 1024, 1: 1024, 4: 1024, 5: 1024}),
     ("gemm_m16_k1536_", {0: 1536, 1: 1536, 4: 1536, 5: 1536}),
@@ -78,9 +77,7 @@ class _IluvatarSmeExporter(iluvatar_aot._IluvatarAotExporter):
         return options
 
     def _attributes(self, descriptor, arg_names, constants, divisible_symbols):
-        attrs = super()._attributes(
-            descriptor, arg_names, constants, divisible_symbols
-        )
+        attrs = super()._attributes(descriptor, arg_names, constants, divisible_symbols)
         attrs.arg_properties["tt.corex_stride"] = dict(self._corex_strides)
         attrs._init_slots()
         return attrs

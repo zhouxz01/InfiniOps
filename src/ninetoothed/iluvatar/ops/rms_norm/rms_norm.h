@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "iluvatar_kernels.hpp"
+#include "ninetoothed/iluvatar/outputs.hpp"
 #include "ninetoothed/ops/rms_norm/dispatch.h"
 
 namespace infini::ops {
@@ -39,6 +40,10 @@ class Operator<RmsNorm, Device::Type::kIluvatar, 9>
 
   static bool supports(const Tensor input, const Tensor weight,
                        const Tensor out) {
+    if (input.ndim() == 3 && out.ndim() == 3) {
+      if (input.size(0) == 0 || input.size(1) == 0) return false;
+      iluvatar::output_span(out);
+    }
     if (RmsNormDispatch::supports(input, weight, out)) {
       return true;
     }
@@ -65,6 +70,10 @@ class Operator<RmsNorm, Device::Type::kIluvatar, 9>
 
   void operator()(const Tensor input, const Tensor weight, float eps,
                   Tensor out) const override {
+    if (!input.data() || !weight.data() || !out.data() ||
+        !supports(input, weight, out)) {
+      throw std::invalid_argument("Invalid Iluvatar RMSNorm invocation");
+    }
     if (input.ndim() == 3 && (!input.IsContiguous() || !out.IsContiguous())) {
       using View = ::ninetoothed::iluvatar::View;
       using Arg = triton_aot::TritonArg<View>;

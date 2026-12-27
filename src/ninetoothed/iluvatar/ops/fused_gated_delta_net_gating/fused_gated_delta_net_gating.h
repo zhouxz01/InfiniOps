@@ -2,9 +2,11 @@
 #define INFINI_OPS_NINETOOTHED_ILUVATAR_OPS_FUSED_GATED_DELTA_NET_GATING_H_
 
 #include <cstdint>
+#include <stdexcept>
 
 #include "base/fused_gated_delta_net_gating.h"
 #include "iluvatar_kernels.hpp"
+#include "ninetoothed/iluvatar/outputs.hpp"
 #include "ninetoothed/triton_views.hpp"
 
 namespace infini::ops {
@@ -20,6 +22,14 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kIluvatar, 9>
 
   static bool supports(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias, float,
                        float, Tensor g, Tensor beta_output) {
+    // Native fallback only asserts this contract in debug builds.
+    if (a.ndim() != 3 || b.shape() != a.shape() || g.shape() != a.shape() ||
+        beta_output.shape() != a.shape() || A_log.ndim() != 1 ||
+        dt_bias.ndim() != 1 || A_log.size(0) != a.size(2) ||
+        dt_bias.size(0) != a.size(2)) {
+      throw std::invalid_argument(
+          "Gating requires matching [B,T,H] tensors and [H] parameters");
+    }
     if (!triton_aot::all_on_device(Device::Type::kIluvatar, a, b, A_log,
                                    dt_bias, g, beta_output) ||
         !triton_aot::all_same_dtype(a, b, A_log, dt_bias) ||
@@ -27,10 +37,10 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kIluvatar, 9>
         beta_output.dtype() != DataType::kFloat32 ||
         !triton_aot::all_contiguous(A_log, dt_bias) ||
         !triton_aot::all_aligned_16(A_log, dt_bias, g, beta_output) ||
-        a.numel() == 0 || a.ndim() != 3 || b.ndim() != 3 || g.ndim() != 3 ||
-        beta_output.ndim() != 3) {
+        a.numel() == 0) {
       return false;
     }
+    iluvatar::require_disjoint(g, beta_output, sizeof(float));
     if (triton_aot::all_contiguous(a, b, g, beta_output)) {
       return true;
     }
@@ -42,6 +52,11 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kIluvatar, 9>
   void operator()(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias, float beta,
                   float threshold, Tensor g,
                   Tensor beta_output) const override {
+    if (!A_log.data() || !a.data() || !b.data() || !dt_bias.data() ||
+        !g.data() || !beta_output.data() ||
+        !supports(A_log, a, b, dt_bias, beta, threshold, g, beta_output)) {
+      throw std::invalid_argument("Invalid Iluvatar gating invocation");
+    }
     using View = ::ninetoothed::iluvatar::View;
     using Arg = triton_aot::TritonArg<View>;
 
@@ -55,10 +70,9 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kIluvatar, 9>
         contig ? hidden : (dim0_rows ? b.strides()[0] : b.strides()[1]);
     const int64_t g_s0 =
         contig ? hidden : (dim0_rows ? g.strides()[0] : g.strides()[1]);
-    const int64_t beta_s0 =
-        contig ? hidden
-               : (dim0_rows ? beta_output.strides()[0]
-                            : beta_output.strides()[1]);
+    const int64_t beta_s0 = contig ? hidden
+                                   : (dim0_rows ? beta_output.strides()[0]
+                                                : beta_output.strides()[1]);
     const uint64_t grid = triton_aot::div_up(total, 256);
 
     triton_aot::launch_by_dtype<View>(

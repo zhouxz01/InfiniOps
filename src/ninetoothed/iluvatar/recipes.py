@@ -65,7 +65,7 @@ def _decode_split_hd256_d128_body(
     d128 = ntl.arange(0, 128)
     cols = ntl.arange(0, 16)
 
-    length = ntl.load(cache_seqlens.source.data_ptr() + batch_idx)
+    length = ntl.load(cache_seqlens.source.data_ptr() + batch_idx).to(ntl.int64)
     q_head_idx = kv_head * group_ratio + safe_rows
     q_base = query.source.data_ptr() + batch_idx * q_s0 + q_head_idx[:, None] * q_s2
     q0 = ntl.load(q_base + d128[None, :], row_mask[:, None], 0.0)
@@ -100,7 +100,9 @@ def _decode_split_hd256_d128_body(
 
         k0 = ntl.load(k_base + d128[None, :])
         k1 = ntl.load(k_base + 128 + d128[None, :])
-        score = (ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))) * scale
+        score = (
+            ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))
+        ) * scale
 
         valid = (pos + cols[None, :]) < length
         score = ntl.where(valid, score, -1e20)
@@ -114,6 +116,9 @@ def _decode_split_hd256_d128_body(
         p_cast = prob.to(query.dtype)
         v0 = ntl.load(v_base + d128[None, :])
         v1 = ntl.load(v_base + 128 + d128[None, :])
+        valid_v = pos + cols[:, None] < length
+        v0 = ntl.where(valid_v, v0, 0.0).to(query.dtype)
+        v1 = ntl.where(valid_v, v1, 0.0).to(query.dtype)
         acc0 = acc0 * alpha[:, None] + ntl.dot(p_cast, v0)
         acc1 = acc1 * alpha[:, None] + ntl.dot(p_cast, v1)
         den = den * alpha + ntl.sum(prob, 1)
@@ -322,12 +327,6 @@ def prefill_hd256_d128_app(
         first_req = first_req + (q_start >= boundary).to(ntl.int32)
         last_req = last_req + (q_end_row >= boundary).to(ntl.int32)
 
-    last_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + last_req + 1) - ntl.load(
-        cu_seqlens_k.source.data_ptr() + last_req
-    )
-    last_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + last_req + 1)
-    causal_k_limit = ntl.maximum(0, last_k_len + q_end_row - last_q_end + 1)
-
     d128 = ntl.arange(0, 128)
     q_rows = q_start + ntl.arange(0, 32)
     q_mask = q_rows < total_tokens
@@ -342,65 +341,77 @@ def prefill_hd256_d128_app(
     acc0 = ntl.zeros((32, 128), dtype=ntl.float32)
     acc1 = ntl.zeros((32, 128), dtype=ntl.float32)
 
-    start_step = first_req * max_tiles
-    end_step = last_req * max_tiles + (causal_k_limit + 31) // 32
-    for step in range(start_step, end_step):
-        req_idx = step // max_tiles
-        kv_pos = (step % max_tiles) * 32
+    # Visit only live tiles. Empty requests between two rows have no valid page.
+    for req_idx in range(first_req, last_req + 1):
         req_q_start = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx)
         req_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx + 1)
-        req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1) - ntl.load(
-            cu_seqlens_k.source.data_ptr() + req_idx
+        req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(
+            ntl.int64
+        ) - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx)
+        limit = ntl.minimum(
+            req_k_len, ntl.maximum(0, req_k_len + q_end_row - req_q_end + 1)
         )
-        max_page = ntl.maximum(0, (req_k_len - 1) // 256)
-        page_id = ntl.load(
-            block_table.source.data_ptr()
-            + req_idx * table_pitch
-            + ntl.minimum(kv_pos // 256, max_page)
-        ).to(ntl.int64)
-        in_page = kv_pos % 256
+        tiles = ntl.where(req_q_start < req_q_end, (limit + 31) // 32, 0)
+        # Use distinct SSA loop carriers for the request and tile loops.
+        local_acc0 = acc0
+        local_acc1 = acc1
+        local_running_max = running_max
+        local_running_sum = running_sum
+        for tile in range(0, ntl.minimum(tiles, max_tiles)):
+            kv_pos = tile * 32
+            page_id = ntl.load(
+                block_table.source.data_ptr() + req_idx * table_pitch + kv_pos // 256
+            ).to(ntl.int64)
+            in_page = kv_pos % 256
 
-        k_base = (
-            k_cache.source.data_ptr()
-            + page_id * k_s0
-            + (in_page + kv_cols[:, None]) * k_s1
-            + kv_head * k_s2
-        )
-        v_base = (
-            v_cache.source.data_ptr()
-            + page_id * v_s0
-            + (in_page + kv_cols[:, None]) * v_s1
-            + kv_head * v_s2
-        )
+            k_base = (
+                k_cache.source.data_ptr()
+                + page_id * k_s0
+                + (in_page + kv_cols[:, None]) * k_s1
+                + kv_head * k_s2
+            )
+            v_base = (
+                v_cache.source.data_ptr()
+                + page_id * v_s0
+                + (in_page + kv_cols[:, None]) * v_s1
+                + kv_head * v_s2
+            )
 
-        k0 = ntl.load(k_base + d128[None, :])
-        k1 = ntl.load(k_base + 128 + d128[None, :])
-        scores = (
-            ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))
-        ) * scale
+            k0 = ntl.load(k_base + d128[None, :])
+            k1 = ntl.load(k_base + 128 + d128[None, :])
+            scores = (
+                ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))
+            ) * scale
 
-        valid = (
-            (q_rows[:, None] >= req_q_start)
-            & (q_rows[:, None] < req_q_end)
-            & (kv_pos + kv_cols[None, :] < req_k_len)
-            & (kv_pos + kv_cols[None, :] <= req_k_len + q_rows[:, None] - req_q_end)
-        )
-        scores = ntl.where(valid, scores, -1e20)
+            valid = (
+                (q_rows[:, None] >= req_q_start)
+                & (q_rows[:, None] < req_q_end)
+                & (kv_pos + kv_cols[None, :] < req_k_len)
+                & (kv_pos + kv_cols[None, :] <= req_k_len + q_rows[:, None] - req_q_end)
+            )
+            scores = ntl.where(valid, scores, -1e20)
 
-        new_max = ntl.maximum(running_max, ntl.max(scores, 1))
-        probs = ntl.where(
-            valid,
-            ntl.exp2((scores - new_max[:, None]) * 1.44269504089),
-            0.0,
-        )
-        rescale = ntl.exp2((running_max - new_max) * 1.44269504089)
-        p_cast = probs.to(query.dtype)
-        v0 = ntl.load(v_base + d128[None, :])
-        v1 = ntl.load(v_base + 128 + d128[None, :])
-        acc0 = acc0 * rescale[:, None] + ntl.dot(p_cast, v0)
-        acc1 = acc1 * rescale[:, None] + ntl.dot(p_cast, v1)
-        running_sum = running_sum * rescale + ntl.sum(probs, 1)
-        running_max = new_max
+            new_max = ntl.maximum(local_running_max, ntl.max(scores, 1))
+            probs = ntl.where(
+                valid,
+                ntl.exp2((scores - new_max[:, None]) * 1.44269504089),
+                0.0,
+            )
+            rescale = ntl.exp2((local_running_max - new_max) * 1.44269504089)
+            p_cast = probs.to(query.dtype)
+            v0 = ntl.load(v_base + d128[None, :])
+            v1 = ntl.load(v_base + 128 + d128[None, :])
+            valid_v = kv_pos + kv_cols[:, None] < req_k_len
+            v0 = ntl.where(valid_v, v0, 0.0).to(query.dtype)
+            v1 = ntl.where(valid_v, v1, 0.0).to(query.dtype)
+            local_acc0 = local_acc0 * rescale[:, None] + ntl.dot(p_cast, v0)
+            local_acc1 = local_acc1 * rescale[:, None] + ntl.dot(p_cast, v1)
+            local_running_sum = local_running_sum * rescale + ntl.sum(probs, 1)
+            local_running_max = new_max
+        acc0 = local_acc0
+        acc1 = local_acc1
+        running_max = local_running_max
+        running_sum = local_running_sum
 
     inv_sum = 1.0 / ntl.maximum(running_sum, 1e-20)
     o_base = out.source.data_ptr() + q_rows[:, None] * o_s0 + head_idx * o_s1
@@ -519,9 +530,9 @@ def rms_norm_256_3d_app(
     h = row % d1
     cols = ntl.arange(0, 256)
     mask = (row < rows) & (cols < width)
-    x = ntl.load(
-        src.source.data_ptr() + t * in_s0 + h * in_s1 + cols, mask, 0.0
-    ).to(ntl.float32)
+    x = ntl.load(src.source.data_ptr() + t * in_s0 + h * in_s1 + cols, mask, 0.0).to(
+        ntl.float32
+    )
     w = ntl.load(weight.source.data_ptr() + cols, mask, 0.0).to(ntl.float32)
     vals = ntl.where(mask, x, 0.0)
     inv = ntl.rsqrt(ntl.sum(vals * vals, 0) / width.to(ntl.float32) + eps)
