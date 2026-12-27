@@ -1,7 +1,9 @@
 """Build the NineToothed Hygon HIP Triton AOT kernel library."""
 
-import sys
+import ast
+import importlib.util
 from pathlib import Path
+import sys
 
 from ninetoothed.backends.materializers import hygon_aot
 
@@ -18,6 +20,15 @@ HYGON_OPS = (
     "mul",
     "flash_attn_with_kvcache",
     "gemm",
+)
+
+# Streaming-read tensor parameter prefixes that benefit from L1-bypass
+# (`cache_modifier=".cg"` -> AMDGCN `glc`) on BW1000 (gfx936).
+_CG_STREAMING_RULES = (
+    ("gemv_1stage_", ("w",)),
+    ("gemv_narrow_", ("w",)),
+    ("decode_split_hd256_", ("k_cache", "v_cache")),
+    ("recurrent_gdr_", ("state",)),
 )
 
 _SCRATCH_BACKEND_CPP = """
@@ -42,6 +53,71 @@ struct ScratchBackend {
 """
 
 
+def _expr_uses_target(node: ast.AST, targets: tuple[str, ...]) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            for target in targets:
+                if child.id == target or child.id.startswith(f"{target}_"):
+                    return True
+    return False
+
+
+class _HygonCgAotExporter(hygon_aot._HygonAotExporter):
+    """Hygon AOT exporter adding `cache_modifier='.cg'` to streaming loads."""
+
+    def __init__(self, target_tensors: tuple[str, ...]):
+        self._target_tensors = target_tensors
+
+    def _kernel_source(self, artifact):
+        source = super()._kernel_source(artifact)
+        tree = ast.parse(source)
+        patched = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr == "load"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "tl"
+            ):
+                continue
+            if not node.args or not _expr_uses_target(
+                node.args[0], self._target_tensors
+            ):
+                continue
+            if any(kw.arg == "cache_modifier" for kw in node.keywords):
+                continue
+            node.keywords.append(
+                ast.keyword(arg="cache_modifier", value=ast.Constant(".cg"))
+            )
+            patched += 1
+        if patched == 0:
+            raise ValueError(
+                f"Expected at least one streaming tl.load for {self._target_tensors} "
+                f"in {artifact.kernel_name}"
+            )
+        ast.fix_missing_locations(tree)
+        return ast.unparse(tree) + "\n"
+
+
+def _export_hygon_tuned(artifact, directory, **kwargs):
+    kernel_name = hygon_aot._HygonAotExporter()._kernel_name(artifact)
+    for token, targets in _CG_STREAMING_RULES:
+        if token in kernel_name:
+            return _HygonCgAotExporter(targets).export(artifact, directory, **kwargs)
+    return hygon_aot.export_hygon(artifact, directory, **kwargs)
+
+
+def _load_local_recipe(path: Path, module_name: str):
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 def main(argv):
     if len(argv) != 2:
         raise SystemExit(f"Usage: `{argv[0]} <output-dir>`.")
@@ -52,19 +128,22 @@ def main(argv):
 
     import triton_builder
 
-    def _drop_unused_skinny_gemm(specs, prefix, _dtypes):
-        skinny_prefix = f"{prefix}_skinny_gemm_splitk_"
-        return [s for s in specs if not s.name.startswith(skinny_prefix)]
+    local_recipes = Path(__file__).resolve().parent / "recipes.py"
+
+    def _transform_specs(specs, prefix, dtypes):
+        recipes_mod = _load_local_recipe(local_recipes, "_infiniops_nt_hygon_recipes")
+        return recipes_mod.transform_hygon_specs(specs, prefix, dtypes)
 
     triton_builder.build_platform(
         Path(argv[1]),
         platform="hygon",
         aot_module=hygon_aot,
-        exporter=hygon_aot.export_hygon,
+        exporter=_export_hygon_tuned,
         op_names=HYGON_OPS,
         build_script=Path(__file__),
         scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
-        spec_transform=_drop_unused_skinny_gemm,
+        spec_transform=_transform_specs,
+        extra_watched=(local_recipes,),
     )
 
 
