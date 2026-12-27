@@ -11,9 +11,10 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
     GM_ADDR block_table_gm, GM_ADDR cache_seqlens_gm,
     GM_ADDR partial_out_gm, GM_ADDR partial_ml_gm, GM_ADDR out_gm,
     int64_t batch_size, int64_t num_heads, int64_t num_kv_heads,
-    int64_t head_dim, int64_t page_size, int64_t max_blocks,
-    int64_t num_splits, int64_t q_seq_stride, int64_t q_head_stride,
-    int64_t o_seq_stride, int64_t o_head_stride, float scale) {
+    int64_t head_dim, int64_t num_blocks, int64_t page_size,
+    int64_t max_blocks, int64_t num_splits, int64_t q_seq_stride,
+    int64_t q_head_stride, int64_t o_seq_stride, int64_t o_head_stride,
+    float scale) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C220_CUBE__
   return;
@@ -38,18 +39,23 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
   const int64_t kv_page_stride = num_kv_heads * head_dim;
   const int64_t kv_block_stride = page_size * kv_page_stride;
 
+  const int64_t kv_gap_blocks = ((kv_page_stride - head_dim) * 2) / 32;
+  const bool kv_gap_fits_u16 =
+      (kv_gap_blocks >= 0) && (kv_gap_blocks <= 65535);
   const bool q_aligned =
       (((uintptr_t)q_gm & 31) == 0) && ((q_seq_stride & 15) == 0) &&
       ((q_head_stride & 15) == 0);
   const bool k_aligned =
-      (((uintptr_t)k_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0);
+      (((uintptr_t)k_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0) &&
+      kv_gap_fits_u16;
   const bool v_aligned =
-      (((uintptr_t)v_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0);
+      (((uintptr_t)v_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0) &&
+      kv_gap_fits_u16;
   const bool o_aligned =
       (((uintptr_t)out_gm & 31) == 0) && ((o_seq_stride & 15) == 0) &&
       ((o_head_stride & 15) == 0);
   const uint16_t d_blks = (uint16_t)((D * 2) / 32);
-  const uint16_t kv_gap = (uint16_t)(((kv_page_stride - head_dim) * 2) / 32);
+  const uint16_t kv_gap = kv_gap_fits_u16 ? (uint16_t)kv_gap_blocks : 0;
 
   TPipe pipe;
   TBuf<TPosition::VECCALC> buf_q_f;
@@ -237,6 +243,9 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
         for (int32_t pi = 0; pi < pn; ++pi) {
           const int64_t page_idx = pc + pi;
           const int64_t block_id = (int64_t)ub_bt.GetValue(pi);
+          if (block_id < 0 || block_id >= num_blocks) {
+            continue;
+          }
           int64_t page_tok_beg = page_idx * page_size;
           int64_t page_tok_end = page_tok_beg + page_size;
           if (page_tok_beg < tok_beg) page_tok_beg = tok_beg;
@@ -695,11 +704,14 @@ extern "C" int launch_nt_ascend_paged_decode_@TAG@(
     int64_t block_table_ptr, int64_t cache_seqlens_ptr,
     int64_t partial_out_ptr, int64_t partial_ml_ptr, int64_t out_ptr,
     int64_t batch_size, int64_t num_heads, int64_t num_kv_heads,
-    int64_t head_dim, int64_t page_size, int64_t max_blocks,
-    int64_t num_splits, int64_t q_seq_stride, int64_t q_head_stride,
-    int64_t o_seq_stride, int64_t o_head_stride, float scale,
-    aclrtStream nt_stream) {
-  if (batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0) return 0;
+    int64_t head_dim, int64_t num_blocks, int64_t page_size,
+    int64_t max_blocks, int64_t num_splits, int64_t q_seq_stride,
+    int64_t q_head_stride, int64_t o_seq_stride, int64_t o_head_stride,
+    float scale, aclrtStream nt_stream) {
+  if (batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 ||
+      num_blocks <= 0 || page_size <= 0 || max_blocks <= 0) {
+    return 0;
+  }
   int64_t total_split_work = batch_size * num_kv_heads * num_splits;
   uint32_t split_blocks =
       (uint32_t)(total_split_work > 48 ? 48 : total_split_work);
@@ -710,8 +722,8 @@ extern "C" int launch_nt_ascend_paged_decode_@TAG@(
       (GM_ADDR)(uintptr_t)cache_seqlens_ptr,
       (GM_ADDR)(uintptr_t)partial_out_ptr, (GM_ADDR)(uintptr_t)partial_ml_ptr,
       (GM_ADDR)(uintptr_t)out_ptr, batch_size, num_heads, num_kv_heads,
-      head_dim, page_size, max_blocks, num_splits, q_seq_stride, q_head_stride,
-      o_seq_stride, o_head_stride, scale);
+      head_dim, num_blocks, page_size, max_blocks, num_splits, q_seq_stride,
+      q_head_stride, o_seq_stride, o_head_stride, scale);
   if (num_splits > 1) {
     int64_t total_merge_work = batch_size * num_heads;
     uint32_t merge_blocks =

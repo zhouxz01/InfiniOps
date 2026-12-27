@@ -181,9 +181,10 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
     GM_ADDR q_gm, GM_ADDR k_cache_gm, GM_ADDR v_cache_gm,
     GM_ADDR cu_seqlens_q_gm, GM_ADDR cu_seqlens_k_gm, GM_ADDR block_table_gm,
     GM_ADDR out_gm, int64_t batch_size, int64_t total_q, int64_t num_heads,
-    int64_t num_kv_heads, int64_t head_dim, int64_t page_size,
-    int64_t max_blocks, int64_t q_tok_stride, int64_t q_head_stride,
-    int64_t o_tok_stride, int64_t o_head_stride, float scale) {
+    int64_t num_kv_heads, int64_t head_dim, int64_t num_blocks,
+    int64_t page_size, int64_t max_blocks, int64_t q_tok_stride,
+    int64_t q_head_stride, int64_t o_tok_stride, int64_t o_head_stride,
+    float scale) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #ifdef __DAV_C220_CUBE__
   return;
@@ -210,18 +211,23 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
   const int64_t kv_page_stride = num_kv_heads * head_dim;
   const int64_t kv_block_stride = page_size * kv_page_stride;
 
+  const int64_t kv_gap_blocks = ((kv_page_stride - head_dim) * 2) / 32;
+  const bool kv_gap_fits_u16 =
+      (kv_gap_blocks >= 0) && (kv_gap_blocks <= 65535);
   const bool q_aligned =
       (((uintptr_t)q_gm & 31) == 0) && ((q_tok_stride & 15) == 0) &&
       ((q_head_stride & 15) == 0);
   const bool k_aligned =
-      (((uintptr_t)k_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0);
+      (((uintptr_t)k_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0) &&
+      kv_gap_fits_u16;
   const bool v_aligned =
-      (((uintptr_t)v_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0);
+      (((uintptr_t)v_cache_gm & 31) == 0) && ((kv_page_stride & 15) == 0) &&
+      kv_gap_fits_u16;
   const bool o_aligned =
       (((uintptr_t)out_gm & 31) == 0) && ((o_tok_stride & 15) == 0) &&
       ((o_head_stride & 15) == 0);
   const uint16_t d_blks = (uint16_t)((D * 2) / 32);
-  const uint16_t kv_gap = (uint16_t)(((kv_page_stride - head_dim) * 2) / 32);
+  const uint16_t kv_gap = kv_gap_fits_u16 ? (uint16_t)kv_gap_blocks : 0;
 
   TPipe pipe;
   TBuf<TPosition::VECCALC> buf_k_f;
@@ -310,6 +316,7 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
 
   int64_t cached_seq = -1;
   int64_t cached_kv_head = -1;
+  bool cached_valid = false;
   const int64_t max_cap = max_blocks * page_size;
 
   for (int64_t w = w_beg; w < w_end; ++w) {
@@ -356,6 +363,7 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
     if (use_ub_cache && (seq_idx != cached_seq || kv_head_idx != cached_kv_head)) {
       cached_seq = seq_idx;
       cached_kv_head = kv_head_idx;
+      cached_valid = false;
       const int32_t ck = (int32_t)k_len;
 
       SetFlag<HardEvent::S_MTE2>(0);
@@ -365,39 +373,42 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
       SetFlag<HardEvent::MTE2_S>(0);
       WaitFlag<HardEvent::MTE2_S>(0);
       const int64_t block_id = (int64_t)ub_bt.GetValue(0);
-      const int64_t kv_base =
-          block_id * kv_block_stride + kv_head_idx * kv_head_stride;
+      if (block_id >= 0 && block_id < num_blocks) {
+        cached_valid = true;
+        const int64_t kv_base =
+            block_id * kv_block_stride + kv_head_idx * kv_head_stride;
 
-      SetFlag<HardEvent::S_MTE2>(0);
-      WaitFlag<HardEvent::S_MTE2>(0);
-      if (k_aligned) {
-        DataCopy(kv_low, gt_k[kv_base],
-                 DataCopyParams((uint16_t)ck, d_blks, kv_gap, 0));
-      } else {
-        for (int32_t ti = 0; ti < ck; ++ti) {
-          DataCopyPad(kv_low[ti * D], gt_k[kv_base + ti * kv_page_stride], cp_d,
-                      pad_d);
+        SetFlag<HardEvent::S_MTE2>(0);
+        WaitFlag<HardEvent::S_MTE2>(0);
+        if (k_aligned) {
+          DataCopy(kv_low, gt_k[kv_base],
+                   DataCopyParams((uint16_t)ck, d_blks, kv_gap, 0));
+        } else {
+          for (int32_t ti = 0; ti < ck; ++ti) {
+            DataCopyPad(kv_low[ti * D], gt_k[kv_base + ti * kv_page_stride],
+                        cp_d, pad_d);
+          }
         }
-      }
-      SetFlag<HardEvent::MTE2_V>(0);
-      WaitFlag<HardEvent::MTE2_V>(0);
-      Cast(k_f, kv_low, RoundMode::CAST_NONE, ck * D);
-      SetFlag<HardEvent::V_MTE2>(0);
-      WaitFlag<HardEvent::V_MTE2>(0);
+        SetFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE2_V>(0);
+        Cast(k_f, kv_low, RoundMode::CAST_NONE, ck * D);
+        SetFlag<HardEvent::V_MTE2>(0);
+        WaitFlag<HardEvent::V_MTE2>(0);
 
-      if (v_aligned) {
-        DataCopy(kv_low, gt_v[kv_base],
-                 DataCopyParams((uint16_t)ck, d_blks, kv_gap, 0));
-      } else {
-        for (int32_t ti = 0; ti < ck; ++ti) {
-          DataCopyPad(kv_low[ti * D], gt_v[kv_base + ti * kv_page_stride], cp_d,
-                      pad_d);
+        if (v_aligned) {
+          DataCopy(kv_low, gt_v[kv_base],
+                   DataCopyParams((uint16_t)ck, d_blks, kv_gap, 0));
+        } else {
+          for (int32_t ti = 0; ti < ck; ++ti) {
+            DataCopyPad(kv_low[ti * D], gt_v[kv_base + ti * kv_page_stride],
+                        cp_d, pad_d);
+          }
         }
+        SetFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE2_V>(0);
+        Cast(v_f, kv_low, RoundMode::CAST_NONE, ck * D);
+        PipeBarrier<PIPE_V>();
       }
-      SetFlag<HardEvent::MTE2_V>(0);
-      WaitFlag<HardEvent::MTE2_V>(0);
-      Cast(v_f, kv_low, RoundMode::CAST_NONE, ck * D);
-      PipeBarrier<PIPE_V>();
     }
 
     for (int32_t g0 = 0; g0 < group_size; g0 += G_MAX) {
@@ -437,18 +448,21 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
       }
 
       if (use_ub_cache) {
-        for (int32_t t0 = 0; t0 < (int32_t)kv_end; t0 += KV_TILE) {
-          int32_t cnt = ((int32_t)kv_end - t0 < KV_TILE)
-                            ? ((int32_t)kv_end - t0)
-                            : KV_TILE;
-          nt_ascend_varlen_run_tile_@TAG@(q_f, acc_f, prod, wbcast, scores,
-                                          red_out, red_work, alpha_buf,
-                                          k_f[t0 * D], v_f[t0 * D], D, cnt, gn,
-                                          m_cur, l_cur);
+        if (cached_valid) {
+          for (int32_t t0 = 0; t0 < (int32_t)kv_end; t0 += KV_TILE) {
+            int32_t cnt = ((int32_t)kv_end - t0 < KV_TILE)
+                              ? ((int32_t)kv_end - t0)
+                              : KV_TILE;
+            nt_ascend_varlen_run_tile_@TAG@(q_f, acc_f, prod, wbcast, scores,
+                                            red_out, red_work, alpha_buf,
+                                            k_f[t0 * D], v_f[t0 * D], D, cnt,
+                                            gn, m_cur, l_cur);
+          }
         }
       } else {
         cached_seq = -1;
         cached_kv_head = -1;
+        cached_valid = false;
         const int64_t p_end = (kv_end + page_size - 1) / page_size;
         for (int64_t pc = 0; pc < p_end; pc += BT_CHUNK) {
           int32_t pn =
@@ -463,6 +477,9 @@ extern "C" __global__ __aicore__ void nt_ascend_varlen_prefill_@TAG@_kernel(
           for (int32_t pi = 0; pi < pn; ++pi) {
             const int64_t page_idx = pc + pi;
             const int64_t block_id = (int64_t)ub_bt.GetValue(pi);
+            if (block_id < 0 || block_id >= num_blocks) {
+              continue;
+            }
             int64_t page_tok_end = (page_idx + 1) * page_size;
             if (page_tok_end > kv_end) page_tok_end = kv_end;
             const int64_t page_cnt = page_tok_end - page_idx * page_size;
@@ -546,10 +563,11 @@ extern "C" int launch_nt_ascend_varlen_prefill_@TAG@(
     int64_t cu_seqlens_q_ptr, int64_t cu_seqlens_k_ptr,
     int64_t block_table_ptr, int64_t out_ptr, int64_t batch_size,
     int64_t total_q, int64_t num_heads, int64_t num_kv_heads, int64_t head_dim,
-    int64_t page_size, int64_t max_blocks, int64_t q_tok_stride,
-    int64_t q_head_stride, int64_t o_tok_stride, int64_t o_head_stride,
-    float scale, aclrtStream nt_stream) {
-  if (batch_size <= 0 || total_q <= 0 || num_heads <= 0 || num_kv_heads <= 0) {
+    int64_t num_blocks, int64_t page_size, int64_t max_blocks,
+    int64_t q_tok_stride, int64_t q_head_stride, int64_t o_tok_stride,
+    int64_t o_head_stride, float scale, aclrtStream nt_stream) {
+  if (batch_size <= 0 || total_q <= 0 || num_heads <= 0 || num_kv_heads <= 0 ||
+      num_blocks <= 0 || page_size <= 0 || max_blocks <= 0) {
     return 0;
   }
   int64_t total_work = total_q * num_kv_heads;
@@ -559,8 +577,8 @@ extern "C" int launch_nt_ascend_varlen_prefill_@TAG@(
       (GM_ADDR)(uintptr_t)v_cache_ptr, (GM_ADDR)(uintptr_t)cu_seqlens_q_ptr,
       (GM_ADDR)(uintptr_t)cu_seqlens_k_ptr,
       (GM_ADDR)(uintptr_t)block_table_ptr, (GM_ADDR)(uintptr_t)out_ptr,
-      batch_size, total_q, num_heads, num_kv_heads, head_dim, page_size,
-      max_blocks, q_tok_stride, q_head_stride, o_tok_stride, o_head_stride,
-      scale);
+      batch_size, total_q, num_heads, num_kv_heads, head_dim, num_blocks,
+      page_size, max_blocks, q_tok_stride, q_head_stride, o_tok_stride,
+      o_head_stride, scale);
   return 0;
 }

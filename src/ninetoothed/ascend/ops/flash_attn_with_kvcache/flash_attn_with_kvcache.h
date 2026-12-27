@@ -87,8 +87,19 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
       return false;
     }
     const int64_t head_dim = static_cast<int64_t>(q.size(3));
+    const int64_t num_blocks = static_cast<int64_t>(k_cache.size(0));
+    const int64_t num_kv_heads = static_cast<int64_t>(k_cache.size(2));
+    const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
     if (q.size(1) != 1 || head_dim <= 0 || head_dim > 128 ||
-        (head_dim % 16) != 0 || k_cache.shape() != v_cache.shape()) {
+        (head_dim % 16) != 0 || num_blocks <= 0 || num_kv_heads <= 0 ||
+        max_blocks <= 0 || k_cache.shape() != v_cache.shape()) {
+      return false;
+    }
+    // AscendC `DataCopyParams::srcStride` is `uint16_t` in 32-byte blocks
+    // (16 fp16/bf16 elements per block). Reject strides whose aligned-path
+    // `kv_gap` would exceed `UINT16_MAX` (65535).
+    const int64_t d_blocks = head_dim / 16;
+    if ((num_kv_heads - 1) > (65535 / d_blocks)) {
       return false;
     }
     if (!k_cache.IsContiguous() || !v_cache.IsContiguous() ||
@@ -135,10 +146,19 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
                   std::optional<Tensor> /*softmax_lse*/) const override {
     const int64_t batch_size = static_cast<int64_t>(q.size(0));
     const int64_t num_heads = static_cast<int64_t>(q.size(2));
+    const int64_t num_blocks = static_cast<int64_t>(k_cache.size(0));
     const int64_t num_kv_heads = static_cast<int64_t>(k_cache.size(2));
     const int64_t head_dim = static_cast<int64_t>(q.size(3));
     const int64_t page_size = static_cast<int64_t>(k_cache.size(1));
     const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
+    if (batch_size <= 0 || num_heads <= 0 || num_blocks <= 0 ||
+        num_kv_heads <= 0 || head_dim <= 0 || head_dim > 128 ||
+        (head_dim % 16) != 0 || page_size <= 0 || max_blocks <= 0 ||
+        (num_kv_heads - 1) > (65535 / (head_dim / 16))) {
+      throw std::invalid_argument(
+          "NineToothed Ascend FlashAttnWithKvcache shape exceeds kernel "
+          "bounds");
+    }
     const int64_t bound =
         config_ptr_ ? FlashAttnWithKvcacheConfig::BoundFrom(*config_ptr_) : 0;
     const int64_t max_cap = (bound > 0) ? bound : (max_blocks * page_size);
@@ -195,9 +215,9 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
         reinterpret_cast<int64_t>(block_table->data()),
         reinterpret_cast<int64_t>(cache_seqlens->data()), partial_out_ptr,
         partial_ml_ptr, reinterpret_cast<int64_t>(out.data()), batch_size,
-        num_heads, num_kv_heads, head_dim, page_size, max_blocks, splits,
-        static_cast<int64_t>(q.stride(0)), static_cast<int64_t>(q.stride(2)),
-        static_cast<int64_t>(out.stride(0)),
+        num_heads, num_kv_heads, head_dim, num_blocks, page_size, max_blocks,
+        splits, static_cast<int64_t>(q.stride(0)),
+        static_cast<int64_t>(q.stride(2)), static_cast<int64_t>(out.stride(0)),
         static_cast<int64_t>(out.stride(2)), scale, stream);
     if (status != 0) {
       throw std::runtime_error(

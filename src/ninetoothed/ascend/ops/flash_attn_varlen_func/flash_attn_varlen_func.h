@@ -68,15 +68,24 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend, 9>
     }
     const int64_t batch_size = static_cast<int64_t>(cu_seqlens_q.size(0)) - 1;
     const int64_t total_q = static_cast<int64_t>(q.size(0));
+    const int64_t num_blocks = static_cast<int64_t>(k.size(0));
     const int64_t page_size = static_cast<int64_t>(k.size(1));
+    const int64_t num_kv_heads = static_cast<int64_t>(k.size(2));
     const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
+    // AscendC `DataCopyParams::srcStride` is `uint16_t` in 32-byte blocks
+    // (16 fp16/bf16 elements per block). Reject strides whose aligned-path
+    // `kv_gap` would exceed `UINT16_MAX` (65535).
+    const int64_t d_blocks = head_dim / 16;
+    if (num_kv_heads <= 0 || (num_kv_heads - 1) > (65535 / d_blocks)) {
+      return false;
+    }
     // Short single/small-batch causal paged prefill (`total_q <= 32`):
     // note that `InfiniLM` passes `max_seqlen_k = block_width * page_size`, so
     // we gate on `total_q`/`max_seqlen_q` and let the kernel handle any
     // `k_len`.
     if (batch_size <= 0 || batch_size > 64 || total_q <= 0 || total_q > 32 ||
         max_seqlen_q <= 0 || max_seqlen_q > 32 || max_seqlen_k <= 0 ||
-        page_size < 64 || max_blocks <= 0) {
+        num_blocks <= 0 || page_size < 64 || max_blocks <= 0) {
       return false;
     }
     return true;
@@ -101,13 +110,16 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend, 9>
     const int64_t batch_size = static_cast<int64_t>(cu_seqlens_q.size(0)) - 1;
     const int64_t total_q = static_cast<int64_t>(q.size(0));
     const int64_t num_heads = static_cast<int64_t>(q.size(1));
+    const int64_t num_blocks = static_cast<int64_t>(k.size(0));
     const int64_t num_kv_heads = static_cast<int64_t>(k.size(2));
     const int64_t head_dim = static_cast<int64_t>(q.size(2));
     const int64_t page_size = static_cast<int64_t>(k.size(1));
     const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
     if (batch_size <= 0 || batch_size > 64 || total_q <= 0 || total_q > 32 ||
-        (head_dim != 64 && head_dim != 128) || page_size < 64 ||
-        max_blocks <= 0) {
+        num_heads <= 0 || num_kv_heads <= 0 ||
+        (head_dim != 64 && head_dim != 128) || num_blocks <= 0 ||
+        page_size < 64 || max_blocks <= 0 ||
+        (num_kv_heads - 1) > (65535 / (head_dim / 16))) {
       throw std::invalid_argument(
           "NineToothed Ascend FlashAttnVarlenFunc shape exceeds kernel bounds");
     }
@@ -124,7 +136,7 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend, 9>
         reinterpret_cast<int64_t>(cu_seqlens_k.data()),
         reinterpret_cast<int64_t>(block_table->data()),
         reinterpret_cast<int64_t>(out.data()), batch_size, total_q, num_heads,
-        num_kv_heads, head_dim, page_size, max_blocks,
+        num_kv_heads, head_dim, num_blocks, page_size, max_blocks,
         static_cast<int64_t>(q.stride(0)), static_cast<int64_t>(q.stride(1)),
         static_cast<int64_t>(out.stride(0)),
         static_cast<int64_t>(out.stride(1)), scale,

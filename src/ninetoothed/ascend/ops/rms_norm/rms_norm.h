@@ -24,8 +24,9 @@ class Operator<RmsNorm, Device::Type::kAscend, 9> : public RmsNorm {
     const auto dt = input.dtype();
     return RmsNorm::supports(input, weight, 1e-6f, out) &&
            (dt == DataType::kBFloat16 || dt == DataType::kFloat16) &&
-           input.IsContiguous() && weight.IsContiguous() &&
-           out.IsContiguous() && input.size(-1) <= 7168 && out.numel() > 0;
+           weight.dtype() == dt && input.IsContiguous() &&
+           weight.IsContiguous() && out.IsContiguous() &&
+           input.size(-1) <= 7168 && out.numel() > 0;
   }
 
   static bool supports(const Tensor input, const Tensor weight,
@@ -37,6 +38,11 @@ class Operator<RmsNorm, Device::Type::kAscend, 9> : public RmsNorm {
 
   void operator()(const Tensor input, const Tensor weight, float eps,
                   Tensor out) const override {
+    if (weight.dtype() != input.dtype()) {
+      throw std::invalid_argument(
+          "NineToothed Ascend `RmsNorm` requires matching input and weight "
+          "dtypes");
+    }
     auto stream = static_cast<aclrtStream>(stream_);
     const int64_t n = static_cast<int64_t>(out.size(-1));
     const int64_t m = static_cast<int64_t>(out.numel()) / n;
