@@ -30,13 +30,15 @@ class Operator<Add, Device::Type::kAscend, 9> : public Add {
       return false;
     }
     if (out.numel() == 0) return false;
-    if (input.shape() == other.shape() && input.shape() == out.shape()) {
+    // Native ACLNN overtakes elementwise add above 131072 elements and
+    // 1D-broadcast add above 256 rows on 910B2 (notably FP16).
+    if (input.shape() == other.shape() && input.shape() == out.shape() &&
+        out.numel() <= 131072) {
       return true;
     }
-    // Native ACLNN overtakes 1D-broadcast add above 2048 rows on 910B2.
     if (other.ndim() == 1 && input.ndim() >= 2 &&
         input.shape() == out.shape() && input.size(-1) == other.size(0) &&
-        out.numel() / out.size(-1) <= 2048) {
+        out.numel() / out.size(-1) <= 256) {
       return true;
     }
     return false;

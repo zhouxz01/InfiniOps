@@ -54,8 +54,8 @@ def add_1d_bf16(x, other, alpha, y):
 
 
 def add_1d_unit_fp16(x, other, y):
-    y = x + other  # noqa: F841
+    y = ntl.cast(x + other, y.dtype)
 
 
 def add_1d_fp16(x, other, alpha, y):
-    y = x + other * alpha  # noqa: F841
+    y = ntl.cast(x + other * alpha, y.dtype)

@@ -9,17 +9,56 @@ import pathlib
 import re
 import subprocess
 import sys
+import types
 
-import ninetoothed
-from ninetoothed import Tensor
-from ninetoothed.backends.toolchain import (
-    _ascend_home_for,
-    _ccec_include_dirs,
-    _cxx_system_include_dirs,
-    find_ccec,
-    resolve_ascendc_arch,
-)
-from ninetoothed.compiler import CompileRequest, DEFAULT_COMPILER
+
+def _load_toolchain():
+    spec = importlib.util.find_spec("ninetoothed")
+    if spec is None or not spec.submodule_search_locations:
+        raise ImportError("ninetoothed package is required for AscendC builds")
+    tc_path = (
+        pathlib.Path(spec.submodule_search_locations[0]) / "backends" / "toolchain.py"
+    )
+    tc_spec = importlib.util.spec_from_file_location("_nt_ascend_toolchain", tc_path)
+    assert tc_spec is not None and tc_spec.loader is not None
+    module = importlib.util.module_from_spec(tc_spec)
+    tc_spec.loader.exec_module(module)
+    return module
+
+
+def _ensure_triton_stub_for_ascendc() -> None:
+    """Allow importing NineToothed's AscendC compiler on Triton-free hosts."""
+    if "triton" in sys.modules or importlib.util.find_spec("triton") is not None:
+        return
+    triton_mod = types.ModuleType("triton")
+    lang_mod = types.ModuleType("triton.language")
+    extra_mod = types.ModuleType("triton.language.extra")
+    libdevice_mod = types.ModuleType("triton.language.extra.libdevice")
+    triton_mod.language = lang_mod
+    lang_mod.extra = extra_mod
+    extra_mod.libdevice = libdevice_mod
+    sys.modules["triton"] = triton_mod
+    sys.modules["triton.language"] = lang_mod
+    sys.modules["triton.language.extra"] = extra_mod
+    sys.modules["triton.language.extra.libdevice"] = libdevice_mod
+
+
+_toolchain = _load_toolchain()
+_ascend_home_for = _toolchain._ascend_home_for
+_ccec_include_dirs = _toolchain._ccec_include_dirs
+_cxx_system_include_dirs = _toolchain._cxx_system_include_dirs
+find_ccec = _toolchain.find_ccec
+resolve_ascendc_arch = _toolchain.resolve_ascendc_arch
+
+
+def _load_ninetoothed():
+    _ensure_triton_stub_for_ascendc()
+    import ninetoothed
+    from ninetoothed import Tensor
+    from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
+
+    return ninetoothed, Tensor, CompileRequest, DEFAULT_COMPILER
+
 
 _OPS_DIR = pathlib.Path(__file__).resolve().parent / "ops"
 
@@ -33,7 +72,7 @@ def _load_op_recipe(op_name: str):
     return module
 
 
-def _kernel_specs():
+def _kernel_specs(ninetoothed, Tensor):
     add_mod = _load_op_recipe("add")
     gelu_mod = _load_op_recipe("gelu")
     silu_mod = _load_op_recipe("silu_and_mul")
@@ -237,14 +276,20 @@ def _compile_ascendc_object(
         )
 
 
-def generate(output_dir: pathlib.Path, arch: str = "dav-c220-vec") -> list[str]:
+def generate(
+    output_dir: pathlib.Path,
+    arch: str = "dav-c220-vec",
+    *,
+    compile_obj: bool = True,
+) -> list[str]:
     arch = resolve_ascendc_arch(arch)
-    output_dir = pathlib.Path(output_dir)
+    output_dir = pathlib.Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    ninetoothed, Tensor, CompileRequest, DEFAULT_COMPILER = _load_ninetoothed()
     sources: list[str] = []
 
-    for name, arr, app, tensors in _kernel_specs():
+    for name, arr, app, tensors in _kernel_specs(ninetoothed, Tensor):
         req = CompileRequest(
             arrangement=arr,
             application=app,
@@ -268,6 +313,7 @@ def generate(output_dir: pathlib.Path, arch: str = "dav-c220-vec") -> list[str]:
         _OPS_DIR / "rotary_embedding" / "rotary.ascendc.in",
         _OPS_DIR / "reshape_and_cache_flash" / "reshape_and_cache_flash.ascendc.in",
         _OPS_DIR / "flash_attn_with_kvcache" / "paged_decode.ascendc.in",
+        _OPS_DIR / "flash_attn_varlen_func" / "varlen_prefill.ascendc.in",
     )
     for template_path in template_paths:
         source = template_path.read_text()
@@ -306,6 +352,30 @@ def generate(output_dir: pathlib.Path, arch: str = "dav-c220-vec") -> list[str]:
         ]
     )
 
+    if (
+        not header_path.is_file()
+        or header_path.read_text(encoding="utf-8") != header_text
+    ):
+        header_path.write_text(header_text, encoding="utf-8")
+
+    if not compile_obj:
+        ascendc_path.write_text(merged_src, encoding="utf-8")
+        manifest_path = output_dir / "manifest.cmake"
+        manifest_path.write_text(
+            "\n".join(
+                [
+                    "set(INFINI_OPS_NINETOOTHED_SOURCES",
+                    f'    "{obj_path.as_posix()}"',
+                    ")",
+                    "",
+                    f'set(INFINI_OPS_NINETOOTHED_INCLUDE_DIRS "{output_dir.as_posix()}")',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return [str(ascendc_path)]
+
     compiler = pathlib.Path(find_ccec()).resolve()
     version = subprocess.check_output([str(compiler), "--version"], text=True)
 
@@ -317,31 +387,29 @@ def generate(output_dir: pathlib.Path, arch: str = "dav-c220-vec") -> list[str]:
     need_compile = not (
         obj_path.is_file()
         and hash_path.is_file()
-        and hash_path.read_text().strip() == digest
+        and hash_path.read_text(encoding="utf-8").strip() == digest
     )
 
-    if not header_path.is_file() or header_path.read_text() != header_text:
-        header_path.write_text(header_text)
-
     if need_compile:
-        ascendc_path.write_text(merged_src)
+        ascendc_path.write_text(merged_src, encoding="utf-8")
         pending = obj_path.with_suffix(".o.tmp")
         _compile_ascendc_object(ascendc_path, pending, arch=arch)
         pending.replace(obj_path)
-        hash_path.write_text(digest + "\n")
+        hash_path.write_text(digest + "\n", encoding="utf-8")
 
     manifest_path = output_dir / "manifest.cmake"
     manifest_path.write_text(
         "\n".join(
             [
                 "set(INFINI_OPS_NINETOOTHED_SOURCES",
-                f'    "{obj_path}"',
+                f'    "{obj_path.as_posix()}"',
                 ")",
                 "",
-                f'set(INFINI_OPS_NINETOOTHED_INCLUDE_DIRS "{output_dir}")',
+                f'set(INFINI_OPS_NINETOOTHED_INCLUDE_DIRS "{output_dir.as_posix()}")',
                 "",
             ]
-        )
+        ),
+        encoding="utf-8",
     )
 
     return [str(obj_path)]
@@ -349,10 +417,19 @@ def generate(output_dir: pathlib.Path, arch: str = "dav-c220-vec") -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("positional_output_dir", nargs="?")
+    parser.add_argument("--output-dir", dest="output_dir")
     parser.add_argument("--arch", default="dav-c220-vec")
+    parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
-    generate(pathlib.Path(args.output_dir), arch=args.arch)
+    out_dir = args.output_dir or args.positional_output_dir
+    if not out_dir:
+        parser.error("either --output-dir or positional output directory is required")
+    generate(
+        pathlib.Path(out_dir),
+        arch=args.arch,
+        compile_obj=not args.generate_only,
+    )
 
 
 if __name__ == "__main__":

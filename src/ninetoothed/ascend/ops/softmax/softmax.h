@@ -27,12 +27,13 @@ class Operator<Softmax, Device::Type::kAscend, 9> : public Softmax {
         dim < 0 ? dim + static_cast<int64_t>(input.ndim()) : dim;
     if (norm_dim != static_cast<int64_t>(input.ndim()) - 1) return false;
     const auto dt = input.dtype();
-    // Use the native CANN `SoftmaxV2` implementation on very large tensors to
-    // preserve sustained throughput.
+    // Keep single-wave execution on 48 AIV cores; native CANN `SoftmaxV2`
+    // overtakes above 48 rows or large tensors on 910B2.
     return (dt == DataType::kBFloat16 || dt == DataType::kFloat16) &&
            out.dtype() == dt && (!dtype.has_value() || *dtype == dt) &&
            input.IsContiguous() && out.IsContiguous() &&
-           input.size(-1) <= 5120 && out.numel() > 0 && out.numel() <= 1048576;
+           input.size(-1) <= 5120 && out.numel() > 0 &&
+           out.numel() / out.size(-1) <= 48 && out.numel() <= 65536;
   }
 
   bool capture_safe() const override { return true; }

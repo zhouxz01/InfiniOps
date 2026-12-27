@@ -14,6 +14,10 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
     int64_t head_dim, int64_t page_size, int64_t max_blocks,
     int64_t num_splits, int64_t q_seq_stride, int64_t q_head_stride,
     int64_t o_seq_stride, int64_t o_head_stride, float scale) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C220_CUBE__
+  return;
+#endif
   constexpr int32_t KV_TILE = 32;
   constexpr int32_t G_MAX = 8;
   constexpr int32_t P_BATCH = 4;
@@ -175,8 +179,8 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
             DataCopyPad(gt_out[o_off], io_low, cp_d);
           }
         }
-        SetFlag<HardEvent::MTE3_V>(0);
-        WaitFlag<HardEvent::MTE3_V>(0);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
       }
       continue;
     }
@@ -381,7 +385,7 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
               }
             }
 
-            // All gn ReduceMax in parallel (disjoint red_out and red_work slices!).
+            // All gn ReduceMax in parallel (disjoint red_out and red_work slices).
             for (int32_t g = 0; g < gn; ++g) {
               ReduceMax<float>(red_out[g * 8], scores[g * KV_TILE],
                                red_work[g * 64], cnt, false);
@@ -399,7 +403,7 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
                   g, need_rescale[g] ? (m_cur[g] - nmax) : 0.0f);
             }
 
-            // 2. Batched Softmax across ALL gn heads (2 barriers total!).
+            // 2. Batched Softmax across all gn heads.
             SetFlag<HardEvent::S_V>(0);
             WaitFlag<HardEvent::S_V>(0);
             Exp(alpha_buf, alpha_buf, gn);
@@ -541,8 +545,8 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_split_@TAG@_kernel(
             }
           }
         }
-        SetFlag<HardEvent::MTE3_V>(0);
-        WaitFlag<HardEvent::MTE3_V>(0);
+        SetFlag<HardEvent::MTE3_S>(0);
+        WaitFlag<HardEvent::MTE3_S>(0);
       } else {
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
@@ -573,6 +577,10 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_merge_@TAG@_kernel(
     GM_ADDR partial_out_gm, GM_ADDR partial_ml_gm, GM_ADDR out_gm,
     int64_t batch_size, int64_t num_heads, int64_t head_dim,
     int64_t num_splits, int64_t o_seq_stride, int64_t o_head_stride) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#ifdef __DAV_C220_CUBE__
+  return;
+#endif
   constexpr int32_t MAX_SPLITS = 16;
   constexpr float NEG_INF = -3.4028234663852886e38f;
 
@@ -677,8 +685,8 @@ extern "C" __global__ __aicore__ void nt_ascend_paged_decode_merge_@TAG@_kernel(
     } else {
       DataCopyPad(gt_out[o_off], ub_out, cp_d);
     }
-    SetFlag<HardEvent::MTE3_V>(0);
-    WaitFlag<HardEvent::MTE3_V>(0);
+    SetFlag<HardEvent::MTE3_S>(0);
+    WaitFlag<HardEvent::MTE3_S>(0);
   }
 }
 

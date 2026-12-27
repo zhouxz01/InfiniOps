@@ -23,9 +23,9 @@ class Operator<ReshapeAndCacheFlash, Device::Type::kAscend, 9>
                        const Tensor slot_mapping, const Tensor k_scale,
                        const Tensor v_scale, const std::string kv_cache_dtype,
                        const Tensor key_cache, const Tensor value_cache) {
-    if (!ReshapeAndCacheFlash::SupportsCommon(key, value, slot_mapping, k_scale,
-                                              v_scale, kv_cache_dtype,
-                                              key_cache, value_cache)) {
+    if (!ReshapeAndCacheFlash::supports(key, value, slot_mapping, k_scale,
+                                        v_scale, kv_cache_dtype, key_cache,
+                                        value_cache)) {
       return false;
     }
     const auto dt = key.dtype();
@@ -47,10 +47,9 @@ class Operator<ReshapeAndCacheFlash, Device::Type::kAscend, 9>
                   Tensor value_cache) const override {
     if (num_tokens_ == 0) return;
 
-    const auto launch =
-        dtype_ == DataType::kFloat16
-            ? launch_nt_ascend_reshape_and_cache_flash_fp16
-            : launch_nt_ascend_reshape_and_cache_flash_bf16;
+    const auto launch = dtype_ == DataType::kFloat16
+                            ? launch_nt_ascend_reshape_and_cache_flash_fp16
+                            : launch_nt_ascend_reshape_and_cache_flash_bf16;
     const int status = launch(
         reinterpret_cast<int64_t>(key.data()),
         reinterpret_cast<int64_t>(value.data()),

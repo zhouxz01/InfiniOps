@@ -1,5 +1,7 @@
 """Pack strided QKV rows into a contiguous view."""
 
+from ninetoothed import language as ntl
+
 
 def arrange_copy_strided_2d(x, y):
     block_size = 4096
@@ -8,4 +10,4 @@ def arrange_copy_strided_2d(x, y):
 
 
 def copy_strided_2d(x, y):
-    y = x  # noqa: F841
+    y = ntl.cast(x, y.dtype)

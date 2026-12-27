@@ -72,8 +72,8 @@ class Operator<RotaryEmbedding, Device::Type::kAscend, 9>
         query.size(0) != positions.size(0)) {
       return false;
     }
-    // Native ACLNN overtakes the AscendC kernel above 512 tokens on 910B2.
-    if (query.size(0) > 512) return false;
+    // Native ACLNN overtakes the AscendC kernel above 256 tokens on 910B2.
+    if (query.size(0) > 256) return false;
     if (key.has_value()) {
       if (key->dtype() != dt || key->stride(-1) != 1) {
         return false;

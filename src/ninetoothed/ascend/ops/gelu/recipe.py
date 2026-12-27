@@ -16,4 +16,4 @@ def gelu_none_bf16(x, y):
 
 def gelu_none_fp16(x, y):
     xf = ntl.cast(x, ntl.float32)
-    y = 0.5 * xf * (1.0 + ntl.erf(xf * 0.7071067811865476))  # noqa: F841
+    y = ntl.cast(0.5 * xf * (1.0 + ntl.erf(xf * 0.7071067811865476)), y.dtype)

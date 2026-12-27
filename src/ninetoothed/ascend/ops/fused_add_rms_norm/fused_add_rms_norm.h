@@ -31,8 +31,9 @@ class Operator<FusedAddRmsNorm, Device::Type::kAscend, 9>
            weight->ndim() == 1 && weight->size(0) == input.size(-1) &&
            weight->dtype() == dt && weight->IsContiguous() &&
            input.size(-1) <= 5120 && input.numel() > 0 &&
-           // Native ACLNN overtakes above 768 rows (notably FP16) on 910B2.
-           input.numel() / input.size(-1) <= 768;
+           // Keep single-wave execution on 48 AIV cores; ACLNN overtakes above
+           // 48 rows on 910B2.
+           input.numel() / input.size(-1) <= 48;
   }
 
   bool capture_safe() const override { return true; }

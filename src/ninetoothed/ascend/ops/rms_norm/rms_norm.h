@@ -22,7 +22,7 @@ class Operator<RmsNorm, Device::Type::kAscend, 9> : public RmsNorm {
   static bool supports(const Tensor input, const Tensor weight, float,
                        const Tensor out) {
     const auto dt = input.dtype();
-    return Valid(input, weight, out) &&
+    return RmsNorm::supports(input, weight, 1e-6f, out) &&
            (dt == DataType::kBFloat16 || dt == DataType::kFloat16) &&
            input.IsContiguous() && weight.IsContiguous() &&
            out.IsContiguous() && input.size(-1) <= 7168 && out.numel() > 0;

@@ -100,15 +100,15 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
       return false;
     }
     const int64_t bound = FlashAttnWithKvcacheConfig::BoundFrom(config);
-    const int64_t max_cap =
-        static_cast<int64_t>(block_table->size(1)) *
-        static_cast<int64_t>(k_cache.size(1));
+    const int64_t max_cap = static_cast<int64_t>(block_table->size(1)) *
+                            static_cast<int64_t>(k_cache.size(1));
     if (bound > 0 && max_cap < bound) {
       return false;
     }
-    // For large batches (B >= 8) at long contexts (> 768), native Cube
+    const int64_t effective_cap = (bound > 0) ? bound : max_cap;
+    // For large batches (B >= 8) above 256 tokens, native Cube
     // `aclnnIncreFlashAttentionV4` (313 TFLOPS AIC) overtakes pure AIV vector.
-    if (q.size(0) >= 8 && (bound == 0 || bound > 768)) {
+    if (q.size(0) >= 8 && effective_cap > 256) {
       return false;
     }
     return true;
@@ -141,8 +141,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
     const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
     const int64_t bound =
         config_ptr_ ? FlashAttnWithKvcacheConfig::BoundFrom(*config_ptr_) : 0;
-    const int64_t max_cap =
-        (bound > 0) ? bound : (max_blocks * page_size);
+    const int64_t max_cap = (bound > 0) ? bound : (max_blocks * page_size);
 
     const int64_t groups = batch_size * num_kv_heads;
     int64_t splits = 1;
