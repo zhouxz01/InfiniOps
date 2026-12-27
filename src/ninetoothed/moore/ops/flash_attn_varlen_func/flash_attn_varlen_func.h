@@ -52,20 +52,16 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kMoore, 9>
       const std::vector<int64_t> window_size, const double softcap,
       const bool deterministic, const bool return_attn_probs, Tensor out,
       std::optional<Tensor> softmax_lse, std::optional<Tensor> s_dmask) {
-    // Reject short per-request batched prefill (e.g. B=16, I=32): q_tile=128
-    // spans 4 requests and loops across empty KV pages proportionally to
-    // table_pitch (+22.5 ms/page).
-    if (block_table &&
-        ninetoothed::dim(q, 0) <
-            ninetoothed::dim(*block_table, 0) *
-                detail::MooreFlashAttnVarlenFuncTraits::kQTile) {
+    if (!Base::supports(q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes,
+                        block_table, max_seqlen_q, max_seqlen_k, dropout_p,
+                        softmax_scale, causal, window_size, softcap,
+                        deterministic, return_attn_probs, out, softmax_lse,
+                        s_dmask)) {
       return false;
     }
-    return Base::supports(q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes,
-                          block_table, max_seqlen_q, max_seqlen_k, dropout_p,
-                          softmax_scale, causal, window_size, softcap,
-                          deterministic, return_attn_probs, out, softmax_lse,
-                          s_dmask);
+    // A 128-row tile spanning several short requests scans unused KV pages.
+    return q.size(0) / detail::MooreFlashAttnVarlenFuncTraits::kQTile >=
+           block_table->size(0);
   }
 };
 
