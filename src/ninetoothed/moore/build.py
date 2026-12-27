@@ -1,11 +1,9 @@
 """Generate the single-TU NineToothed Moore Threads MUSA kernel library."""
 
-import json
 from pathlib import Path
 import sys
 
 from ninetoothed.backends.materializers import moore_aot
-from ninetoothed.compiler import lower
 
 _SCRATCH_BACKEND_CPP = """
 struct ScratchBackend {
@@ -179,68 +177,19 @@ def main(argv: list[str]) -> None:
     import triton_builder
     from moore import gemv_1stage
 
-    out_dir = Path(argv[1]).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prefix = "nt_moore"
-    dtypes = triton_builder.DEFAULT_DTYPES
+    def _append_gemv(specs, prefix, dtypes):
+        return [*specs, *gemv_1stage.kernel_specs(prefix, dtypes)]
 
-    specs, recipe_paths = triton_builder.collect_kernel_specs(
-        OP_CONFIGS, prefix, dtypes
-    )
-    specs.extend(gemv_1stage.kernel_specs(prefix, dtypes))
-    watched = [
-        Path(__file__).resolve(),
-        Path(gemv_1stage.__file__).resolve(),
-        *recipe_paths,
-    ]
-
-    stamp_path = out_dir / ".moore_nt_stamp.json"
-    fingerprint = triton_builder._source_fingerprint(moore_aot, watched)
-    if stamp_path.exists():
-        cached = json.loads(stamp_path.read_text(encoding="utf-8"))
-        names = cached.get("kernels", [])
-        if (
-            cached.get("fingerprint") == fingerprint
-            and names
-            and (out_dir / "_triton_aot.hpp").exists()
-            and (out_dir / "moore_aot.hpp").exists()
-            and (out_dir / "moore_kernels.hpp").exists()
-            and (out_dir / "moore_kernels.cpp").exists()
-            and all((out_dir / f"{name}.inc").exists() for name in names)
-        ):
-            return
-
-    exporter = _make_exporter()
-    kernel_names = []
-    for spec in specs:
-        artifact = lower(
-            spec.layout,
-            spec.application,
-            list(spec.tensors),
-            backend="triton",
-            kernel_name=spec.name,
-            max_num_configs=1,
-        )
-        export_kwargs = {
-            "block": spec.block,
-            "num_warps": spec.num_warps,
-            "num_stages": spec.num_stages,
-            "const_strides": spec.const_strides,
-            "aligned_inputs": spec.aligned_inputs,
-            "divisible_by": spec.divisible_by,
-            "constexpr_params": spec.constexpr_params,
-        }
-        if spec.extra_export_kwargs:
-            export_kwargs.update(spec.extra_export_kwargs)
-        exporter(artifact, out_dir, **export_kwargs)
-        kernel_names.append(spec.name)
-
-    triton_builder._emit_wrappers(
-        out_dir, "moore", moore_aot, kernel_names, _SCRATCH_BACKEND_CPP
-    )
-    stamp_path.write_text(
-        json.dumps({"fingerprint": fingerprint, "kernels": kernel_names}, indent=2),
-        encoding="utf-8",
+    triton_builder.build_platform(
+        Path(argv[1]),
+        platform="moore",
+        aot_module=moore_aot,
+        exporter=_make_exporter(),
+        op_configs=OP_CONFIGS,
+        build_script=Path(__file__),
+        scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
+        spec_transform=_append_gemv,
+        extra_watched=(gemv_1stage.__file__,),
     )
 
 

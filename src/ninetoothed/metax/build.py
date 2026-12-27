@@ -66,16 +66,6 @@ OP_CONFIGS = (
         },
     ),
     (
-        "gemm",
-        {
-            "block_n": 64,
-            "split_configs": ((4, 4), (8, 4)),
-            "num_stages": 2,
-            "reduce_warps": 1,
-            "reduce_stages": 1,
-        },
-    ),
-    (
         "reshape_and_cache_flash",
         {
             "num_warps": 1,

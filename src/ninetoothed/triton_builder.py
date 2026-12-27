@@ -42,15 +42,20 @@ class KernelSpec:
     extra_export_kwargs: dict | None = None
 
 
-def load_op_recipe(op_name: str):
-    """Load `src/ninetoothed/ops/<op_name>/recipe.py` as a Python module."""
-    recipe_path = OPS_ROOT / op_name / "recipe.py"
-    module_name = f"_infiniops_nt_recipe_{op_name}"
+def load_recipe_file(recipe_path: Path, module_name: str):
+    """Load an arbitrary recipe Python file as a module."""
     spec = importlib.util.spec_from_file_location(module_name, recipe_path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)
-    return module, recipe_path
+    return module
+
+
+def load_op_recipe(op_name: str):
+    """Load `src/ninetoothed/ops/<op_name>/recipe.py` as a Python module."""
+    recipe_path = OPS_ROOT / op_name / "recipe.py"
+    module_name = f"_infiniops_nt_recipe_{op_name}"
+    return load_recipe_file(recipe_path, module_name), recipe_path
 
 
 def collect_kernel_specs(op_configs, prefix: str, dtypes=DEFAULT_DTYPES):
@@ -184,6 +189,8 @@ def build_platform(
     build_script: Path,
     scratch_backend_cpp: str | None = None,
     dtypes=DEFAULT_DTYPES,
+    spec_transform=None,
+    extra_watched=(),
 ):
     """Build or reuse cached Triton AOT kernels and single-TU wrappers."""
     out_dir = Path(out_dir).resolve()
@@ -191,7 +198,13 @@ def build_platform(
 
     prefix = f"nt_{platform}"
     specs, recipe_paths = collect_kernel_specs(op_configs, prefix, dtypes)
-    watched = [Path(build_script).resolve(), *recipe_paths]
+    if spec_transform is not None:
+        specs = spec_transform(specs, prefix, dtypes)
+    watched = [
+        Path(build_script).resolve(),
+        *(Path(p).resolve() for p in extra_watched),
+        *recipe_paths,
+    ]
 
     stamp_path = out_dir / f".{platform}_nt_stamp.json"
     fingerprint = _source_fingerprint(aot_module, watched)

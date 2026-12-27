@@ -85,9 +85,7 @@ def _skinny_wide_app(a, w, m_dim, n_dim, k_tiles, alpha, out):
         )
         a_t = ntl.where(
             m_mask[None, :],
-            ntl.load(
-                a.source.data_ptr() + safe_ms[None, :] * k_dim + k_offs[:, None]
-            ),
+            ntl.load(a.source.data_ptr() + safe_ms[None, :] * k_dim + k_offs[:, None]),
             0.0,
         ).to(a.dtype)
         acc = acc + ntl.dot(w_tile, a_t)

@@ -1,7 +1,5 @@
 """Generate the single-TU NineToothed Hygon HIP kernel library."""
 
-import importlib.util
-import json
 from pathlib import Path
 import sys
 
@@ -126,14 +124,6 @@ OP_CONFIGS = (
 )
 
 
-def _load_local_recipe(path: Path, name: str):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 def main(argv: list[str]) -> None:
     if len(argv) != 2:
         raise SystemExit(f"Usage: `{argv[0]} <output-dir>`.")
@@ -143,64 +133,24 @@ def main(argv: list[str]) -> None:
         sys.path.insert(0, str(nt_root))
     import triton_builder
 
-    out_dir = Path(argv[1]).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prefix = "nt_hygon"
-
-    specs, recipe_paths = triton_builder.collect_kernel_specs(
-        OP_CONFIGS, prefix, triton_builder.DEFAULT_DTYPES
-    )
     gemm_recipe_path = Path(__file__).resolve().parent / "ops" / "gemm" / "recipe.py"
-    gemm_mod = _load_local_recipe(gemm_recipe_path, "_infiniops_nt_hygon_gemm")
-    specs.extend(gemm_mod.kernel_specs(prefix, triton_builder.DEFAULT_DTYPES))
-    watched = [Path(__file__).resolve(), gemm_recipe_path, *recipe_paths]
 
-    stamp_path = out_dir / ".hygon_nt_stamp.json"
-    fingerprint = triton_builder._source_fingerprint(hygon_aot, watched)
-    if stamp_path.exists():
-        cached = json.loads(stamp_path.read_text(encoding="utf-8"))
-        names = cached.get("kernels", [])
-        if (
-            cached.get("fingerprint") == fingerprint
-            and names
-            and (out_dir / "_triton_aot.hpp").exists()
-            and (out_dir / "hygon_aot.hpp").exists()
-            and (out_dir / "hygon_kernels.hpp").exists()
-            and (out_dir / "hygon_kernels.cpp").exists()
-            and all((out_dir / f"{name}.inc").exists() for name in names)
-        ):
-            return
-
-    kernel_names = []
-    for spec in specs:
-        artifact = triton_builder.lower(
-            spec.layout,
-            spec.application,
-            list(spec.tensors),
-            backend="triton",
-            kernel_name=spec.name,
-            max_num_configs=1,
+    def _append_local_gemm(specs, prefix, dtypes):
+        gemm_mod = triton_builder.load_recipe_file(
+            gemm_recipe_path, "_infiniops_nt_hygon_gemm"
         )
-        export_kwargs = {
-            "block": spec.block,
-            "num_warps": spec.num_warps,
-            "num_stages": spec.num_stages,
-            "const_strides": spec.const_strides,
-            "aligned_inputs": spec.aligned_inputs,
-            "divisible_by": spec.divisible_by,
-            "constexpr_params": spec.constexpr_params,
-        }
-        if spec.extra_export_kwargs:
-            export_kwargs.update(spec.extra_export_kwargs)
-        hygon_aot.export_hygon(artifact, out_dir, **export_kwargs)
-        kernel_names.append(spec.name)
+        return [*specs, *gemm_mod.kernel_specs(prefix, dtypes)]
 
-    triton_builder._emit_wrappers(
-        out_dir, "hygon", hygon_aot, kernel_names, _SCRATCH_BACKEND_CPP
-    )
-    stamp_path.write_text(
-        json.dumps({"fingerprint": fingerprint, "kernels": kernel_names}, indent=2),
-        encoding="utf-8",
+    triton_builder.build_platform(
+        Path(argv[1]),
+        platform="hygon",
+        aot_module=hygon_aot,
+        exporter=hygon_aot.export_hygon,
+        op_configs=OP_CONFIGS,
+        build_script=Path(__file__),
+        scratch_backend_cpp=_SCRATCH_BACKEND_CPP,
+        spec_transform=_append_local_gemm,
+        extra_watched=(gemm_recipe_path,),
     )
 
 

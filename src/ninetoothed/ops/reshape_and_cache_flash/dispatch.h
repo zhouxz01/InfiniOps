@@ -27,6 +27,8 @@ class ReshapeAndCacheFlashDispatch : public ReshapeAndCacheFlash {
     if (!all_on_device(Traits::kDevice, key, value, slot_mapping, key_cache,
                        value_cache) ||
         !all_same_dtype(key, value, key_cache, value_cache) ||
+        slot_mapping.dtype() != DataType::kInt64 ||
+        !slot_mapping.IsContiguous() ||
         !all_aligned_16(key, value, key_cache, value_cache) ||
         !all_contiguous(key_cache, value_cache)) {
       return false;
