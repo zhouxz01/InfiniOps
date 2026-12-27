@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 
 #include "base/argmax.h"
 #include "data_type.h"
@@ -34,8 +33,7 @@ class CudaArgmax : public Argmax {
            "`CudaArgmax` input and output must be on the same device");
 
     auto error = Backend::Malloc(&default_workspace_, workspace_size_);
-    if (error != 0)
-      throw std::runtime_error("CudaArgmax failed to allocate workspace");
+    assert(error == 0 && "`CudaArgmax` failed to allocate workspace");
   }
 
   ~CudaArgmax() override {
