@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 #include "base/rotary_embedding.h"
 #include "ninetoothed/triton_views.hpp"
@@ -114,7 +115,8 @@ class RotaryEmbeddingDispatch : public RotaryEmbedding {
 
   void operator()(const Tensor positions, Tensor query,
                   std::optional<Tensor> key, const Tensor cos_sin_cache,
-                  int64_t, bool, int64_t, bool) const override {
+                  int64_t head_size, bool is_neox, int64_t rope_dim_offset,
+                  bool inverse) const override {
     const int64_t tokens = count(positions);
     int64_t q_heads = 0;
     int64_t q_token_stride = 0;
@@ -138,14 +140,20 @@ class RotaryEmbeddingDispatch : public RotaryEmbedding {
                      q_token_stride);
         return;
       }
-      if constexpr (Traits::kRequireAdjacentQK) {
-        throw std::invalid_argument(
-            "NineToothed RotaryEmbedding requires adjacent packed Q and K");
+
+      const bool k_aligned = is_aligned_16(*key);
+      const bool k_stride_ok =
+          !Traits::kRequireTokenStrideDiv16 || (k_token_stride % 16 == 0);
+      if (k_aligned && k_stride_ok) {
+        launch_heads(query, positions, cos_sin_cache, tokens, q_heads,
+                     q_token_stride);
+        launch_heads(*key, positions, cos_sin_cache, tokens, k_heads,
+                     k_token_stride);
+        return;
       }
-      launch_heads(query, positions, cos_sin_cache, tokens, q_heads,
-                   q_token_stride);
-      launch_heads(*key, positions, cos_sin_cache, tokens, k_heads,
-                   k_token_stride);
+
+      fallback_native(positions, query, key, cos_sin_cache, head_size, is_neox,
+                      rope_dim_offset, inverse);
       return;
     }
 
@@ -154,6 +162,29 @@ class RotaryEmbeddingDispatch : public RotaryEmbedding {
   }
 
  private:
+  template <Device::Type kDev = Traits::kDevice>
+  void fallback_native(const Tensor& positions, Tensor& query,
+                       std::optional<Tensor>& key, const Tensor& cos_sin_cache,
+                       int64_t head_size, bool is_neox, int64_t rope_dim_offset,
+                       bool inverse) const {
+    using Native = Operator<RotaryEmbedding, kDev, 0>;
+    if constexpr (std::is_base_of_v<RotaryEmbedding, Native>) {
+      Native native(positions, query, key, cos_sin_cache, head_size, is_neox,
+                    rope_dim_offset, inverse);
+      if (handle_ptr_) {
+        native.set_handle(*handle_ptr_);
+      }
+      native.set_stream(stream_);
+      native.set_workspace(workspace_);
+      native.set_workspace_size_in_bytes(workspace_size_in_bytes_);
+      native(positions, query, key, cos_sin_cache, head_size, is_neox,
+             rope_dim_offset, inverse);
+      return;
+    }
+    throw std::invalid_argument(
+        "NineToothed RotaryEmbedding requires aligned Q/K or native slot 0");
+  }
+
   static bool parse_qk(const Tensor& positions, const Tensor& tensor,
                        int64_t tokens, int64_t* heads, int64_t* token_stride) {
     const std::size_t pos_ndim = positions.ndim();

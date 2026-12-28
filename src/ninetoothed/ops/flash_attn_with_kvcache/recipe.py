@@ -63,7 +63,7 @@ def _split_decode_strided_body(
     rows = ntl.arange(0, 16)
     ds = ntl.arange(0, 128)
     cols = ntl.arange(0, block_n)
-    length = ntl.load(lens.source.data_ptr() + batch_idx)
+    length = ntl.maximum(0, ntl.load(lens.source.data_ptr() + batch_idx))
     query = ntl.load(
         q.source.data_ptr()
         + (
@@ -75,13 +75,19 @@ def _split_decode_strided_body(
     peak = ntl.full((16,), -1e20, dtype=ntl.float32)
     den = ntl.zeros((16,), dtype=ntl.float32)
     acc = ntl.zeros((16, 128), dtype=ntl.float32)
+    max_page_idx = ntl.maximum(0, pitch - 1)
+    max_len = pitch * 256
     total_tiles = (length + block_n_minus_1) // block_n
     steps = ntl.maximum(0, (total_tiles + num_splits_minus_1 - split) // num_splits)
     for step in range(0, steps):
         tile_idx = split + step * num_splits
         pos = tile_idx * block_n
-        page_id = ntl.load(tab.source.data_ptr() + batch_idx * pitch + pos // 256).to(
-            ntl.int64
+        page_idx = ntl.minimum(pos // 256, max_page_idx)
+        page_id = ntl.maximum(
+            0,
+            ntl.load(tab.source.data_ptr() + batch_idx * pitch + page_idx).to(
+                ntl.int64
+            ),
         )
         base = (page_id * 256 * kv_heads + head) * 128
         offsets = (pos % 256) + cols
@@ -92,7 +98,9 @@ def _split_decode_strided_body(
             v.source.data_ptr() + base + offsets[:, None] * kv_tok_stride + ds[None, :]
         )
         score = ntl.dot(query, kt) * 0.08838834764831845
-        valid = (pos + cols[None, :]) < length
+        token_pos = pos + cols
+        row_valid = (token_pos < length) & (token_pos < max_len)
+        valid = row_valid[None, :]
         score = ntl.where(valid, score, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -101,6 +109,7 @@ def _split_decode_strided_body(
             0.0,
         )
         alpha = ntl.exp2((peak - maximum) * 1.44269504089)
+        val = ntl.where(row_valid[:, None], val, 0.0).to(q.dtype)
         acc = acc * alpha[:, None] + ntl.dot(prob.to(q.dtype), val)
         den = den * alpha + ntl.sum(prob, 1)
         peak = maximum
@@ -142,7 +151,7 @@ def _split_decode_contiguous_body(
     rows = ntl.arange(0, 16)
     ds = ntl.arange(0, 128)
     cols = ntl.arange(0, block_n)
-    length = ntl.load(lens.source.data_ptr() + batch_idx)
+    length = ntl.maximum(0, ntl.load(lens.source.data_ptr() + batch_idx))
     query = ntl.load(
         q.source.data_ptr()
         + (
@@ -154,14 +163,20 @@ def _split_decode_contiguous_body(
     peak = ntl.full((16,), -1e20, dtype=ntl.float32)
     den = ntl.zeros((16,), dtype=ntl.float32)
     acc = ntl.zeros((16, 128), dtype=ntl.float32)
+    max_page_idx = ntl.maximum(0, pitch - 1)
+    max_len = pitch * 256
     total_tiles = (length + block_n_minus_1) // block_n
     tiles_per_split = (total_tiles + num_splits - 1) // num_splits
     start_tile = split * tiles_per_split
     end_tile = ntl.minimum(start_tile + tiles_per_split, total_tiles)
     for tile_idx in range(start_tile, end_tile):
         page = tile_idx // tiles_per_page
-        page_id = ntl.load(tab.source.data_ptr() + batch_idx * pitch + page).to(
-            ntl.int64
+        page_idx = ntl.minimum(page, max_page_idx)
+        page_id = ntl.maximum(
+            0,
+            ntl.load(tab.source.data_ptr() + batch_idx * pitch + page_idx).to(
+                ntl.int64
+            ),
         )
         base = (page_id * 256 * kv_heads + head) * 128
         offsets = (tile_idx % tiles_per_page) * block_n + cols
@@ -172,7 +187,9 @@ def _split_decode_contiguous_body(
             v.source.data_ptr() + base + offsets[:, None] * kv_tok_stride + ds[None, :]
         )
         score = ntl.dot(query, kt) * 0.08838834764831845
-        valid = page * 256 + offsets[None, :] < length
+        token_pos = page * 256 + offsets
+        row_valid = (token_pos < length) & (token_pos < max_len)
+        valid = row_valid[None, :]
         score = ntl.where(valid, score, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -181,6 +198,7 @@ def _split_decode_contiguous_body(
             0.0,
         )
         alpha = ntl.exp2((peak - maximum) * 1.44269504089)
+        val = ntl.where(row_valid[:, None], val, 0.0).to(q.dtype)
         acc = acc * alpha[:, None] + ntl.dot(prob.to(q.dtype), val)
         den = den * alpha + ntl.sum(prob, 1)
         peak = maximum

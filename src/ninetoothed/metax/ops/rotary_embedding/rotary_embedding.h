@@ -16,7 +16,7 @@ struct MetaxRotaryEmbeddingTraits {
   static constexpr int64_t kMaxTokens = 32;
   static constexpr bool kAllow2DPositions = false;
   static constexpr bool kAllow2DQK = true;
-  static constexpr bool kCheckOffsetInverse = false;
+  static constexpr bool kCheckOffsetInverse = true;
   static constexpr bool kRequireTokenStrideDiv16 = true;
   static constexpr bool kCheckKeyAligned16 = true;
   static constexpr int64_t kMaxTotalHeads = 0;

@@ -107,7 +107,7 @@ OP_CONFIGS = (
         {
             "schedule": "strided",
             "kv_heads_list": (4,),
-            "split_configs": ((4, 2, 32, 1), (8, 2, 32, 1), (16, 2, 32, 1)),
+            "split_configs": ((4, 2, 32, 1), (16, 2, 32, 1)),
             "merge_warps": 1,
             "split_extra_export_kwargs": {"en_wmma": True},
             "merge_extra_export_kwargs": {"en_wmma": False},

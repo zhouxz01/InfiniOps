@@ -44,17 +44,11 @@ struct MooreFlashAttnWithKvcacheTraits {
     if (splits == 16) {
       return ::ninetoothed::moore::nt_moore_decode_split_s16_bf16;
     }
-    if (splits == 8) {
-      return ::ninetoothed::moore::nt_moore_decode_split_s8_bf16;
-    }
     return ::ninetoothed::moore::nt_moore_decode_split_s4_bf16;
   }
   static ninetoothed::TritonKernelFn<View> split_fp16(int64_t, int64_t splits) {
     if (splits == 16) {
       return ::ninetoothed::moore::nt_moore_decode_split_s16_fp16;
-    }
-    if (splits == 8) {
-      return ::ninetoothed::moore::nt_moore_decode_split_s8_fp16;
     }
     return ::ninetoothed::moore::nt_moore_decode_split_s4_fp16;
   }
@@ -62,17 +56,11 @@ struct MooreFlashAttnWithKvcacheTraits {
     if (splits == 16) {
       return ::ninetoothed::moore::nt_moore_decode_merge_s16_bf16;
     }
-    if (splits == 8) {
-      return ::ninetoothed::moore::nt_moore_decode_merge_s8_bf16;
-    }
     return ::ninetoothed::moore::nt_moore_decode_merge_s4_bf16;
   }
   static ninetoothed::TritonKernelFn<View> merge_fp16(int64_t splits) {
     if (splits == 16) {
       return ::ninetoothed::moore::nt_moore_decode_merge_s16_fp16;
-    }
-    if (splits == 8) {
-      return ::ninetoothed::moore::nt_moore_decode_merge_s8_fp16;
     }
     return ::ninetoothed::moore::nt_moore_decode_merge_s4_fp16;
   }

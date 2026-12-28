@@ -119,12 +119,18 @@ def _paged_prefill_body(
         req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1) - ntl.load(
             cu_seqlens_k.source.data_ptr() + req_idx
         )
-        max_page = ntl.maximum(0, (req_k_len - 1) // 256)
-        page_id = ntl.load(
-            block_table.source.data_ptr()
-            + req_idx * table_pitch
-            + ntl.minimum(kv_pos // 256, max_page)
-        ).to(ntl.int64)
+        max_page = ntl.minimum(
+            ntl.maximum(0, (req_k_len - 1) // 256),
+            ntl.maximum(0, table_pitch - 1),
+        )
+        page_id = ntl.maximum(
+            0,
+            ntl.load(
+                block_table.source.data_ptr()
+                + req_idx * table_pitch
+                + ntl.minimum(kv_pos // 256, max_page)
+            ).to(ntl.int64),
+        )
         kv_base = ((page_id * 256 + kv_pos % 256) * kv_heads + head_idx // 7) * 128
 
         k_tile_t = ntl.load(
@@ -159,6 +165,9 @@ def _paged_prefill_body(
             0.0,
         )
         rescale = ntl.exp2((running_max - new_max) * 1.44269504089)
+        v_tile = ntl.where((kv_pos + kv_cols[:, None]) < req_k_len, v_tile, 0.0).to(
+            query.dtype
+        )
         acc = acc * rescale[:, None] + ntl.dot(probs.to(query.dtype), v_tile)
         running_sum = running_sum * rescale + ntl.sum(probs, 1)
         running_max = new_max
