@@ -7,7 +7,6 @@
 
 #include "iluvatar_kernels.hpp"
 #include "native/cuda/iluvatar/ops/flash_attn_varlen_func/kernel.h"
-#include "ninetoothed/iluvatar/checked_indices.hpp"
 #include "ninetoothed/iluvatar/sme.hpp"
 #include "ninetoothed/ops/flash_attn_varlen_func/dispatch.h"
 
@@ -61,8 +60,6 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kIluvatar, 9>
            v.stride(2) == 256;
   }
 
-  bool capture_safe() const override { return false; }
-
   void operator()(const Tensor q, const Tensor k, const Tensor v,
                   const Tensor cu_seqlens_q, const Tensor cu_seqlens_k,
                   const std::optional<Tensor> alibi_slopes,
@@ -74,15 +71,15 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kIluvatar, 9>
                   const bool deterministic, const bool return_attn_probs,
                   Tensor out, std::optional<Tensor> softmax_lse,
                   std::optional<Tensor> s_dmask) const override {
-    if (!q.data() || !k.data() || !v.data() || !out.data() ||
+    if (!q.data() || !k.data() || !v.data() || !cu_seqlens_q.data() ||
+        !cu_seqlens_k.data() || !out.data() ||
         !supports(q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes,
                   block_table, max_seqlen_q, max_seqlen_k, dropout_p,
                   softmax_scale, causal, window_size, softcap, deterministic,
-                  return_attn_probs, out, softmax_lse, s_dmask)) {
+                  return_attn_probs, out, softmax_lse, s_dmask) ||
+        !block_table->data()) {
       throw std::invalid_argument("Invalid Iluvatar paged prefill invocation");
     }
-    iluvatar::check_prefill(stream_, q, k, cu_seqlens_q, cu_seqlens_k,
-                            *block_table, max_seqlen_q, max_seqlen_k);
     if (!iluvatar::sme_aligned(k, v)) {
       return iluvatar::launch_native<FlashAttnVarlenFunc>(
           stream_, q, k, v, cu_seqlens_q, cu_seqlens_k, alibi_slopes,

@@ -5,7 +5,6 @@
 #include <optional>
 
 #include "iluvatar_kernels.hpp"
-#include "ninetoothed/iluvatar/checked_indices.hpp"
 #include "ninetoothed/iluvatar/outputs.hpp"
 #include "ninetoothed/ops/recurrent_gated_delta_rule/dispatch.h"
 
@@ -32,7 +31,7 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kIluvatar, 9>
   using RecurrentGatedDeltaRuleDispatch::RecurrentGatedDeltaRuleDispatch;
   using RecurrentGatedDeltaRuleDispatch::operator();
 
-  bool capture_safe() const override { return false; }
+  bool capture_safe() const override { return true; }
 
   static bool supports(const Tensor q, const Tensor k, const Tensor v,
                        const Tensor g, const Tensor beta, Tensor initial_state,
@@ -80,30 +79,16 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kIluvatar, 9>
     if (!q.data() || !k.data() || !v.data() || !g.data() || !beta.data() ||
         !initial_state.data() || !out.data() ||
         !supports(q, k, v, g, beta, initial_state, initial_state_indices,
-                  final_state_indices, out, final_state, use_qk_l2norm)) {
+                  final_state_indices, out, final_state, use_qk_l2norm) ||
+        !initial_state_indices->data() || !final_state_indices->data()) {
       throw std::invalid_argument(
           "Invalid Iluvatar recurrent delta invocation");
-    }
-    const auto [reads, writes] = iluvatar::read_indices(
-        stream_, *initial_state_indices, *final_state_indices);
-    for (std::size_t i = 0; i < reads.size(); ++i) {
-      if (reads[i] < 0 || writes[i] < 0 ||
-          static_cast<std::size_t>(reads[i]) >= initial_state.size(0) ||
-          static_cast<std::size_t>(writes[i]) >= initial_state.size(0)) {
-        throw std::out_of_range("Recurrent delta state index outside pool");
-      }
-      for (std::size_t j = 0; j < i; ++j) {
-        if (writes[i] == writes[j] || writes[i] == reads[j] ||
-            writes[j] == reads[i]) {
-          throw std::invalid_argument(
-              "Cross-request recurrent state write conflict");
-        }
-      }
     }
     using View = ::ninetoothed::iluvatar::View;
     using Arg = triton_aot::TritonArg<View>;
 
     const int64_t b_req = triton_aot::dim(q, 0);
+    const int64_t pool_size = triton_aot::dim(initial_state, 0);
     const int64_t hk = triton_aot::dim(q, 2);
     const int64_t hv = triton_aot::dim(v, 2);
     const int64_t group_ratio = hv / hk;
@@ -150,7 +135,8 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kIluvatar, 9>
          Arg{&b_s2},
          Arg{&o_s0},
          Arg{&o_s2},
-         Arg{&use_l2}});
+         Arg{&use_l2},
+         Arg{&pool_size}});
   }
 };
 

@@ -8,7 +8,6 @@
 
 #include "iluvatar_kernels.hpp"
 #include "native/cuda/iluvatar/ops/flash_attn_with_kvcache/kernel.h"
-#include "ninetoothed/iluvatar/checked_indices.hpp"
 #include "ninetoothed/iluvatar/sme.hpp"
 #include "ninetoothed/ops/flash_attn_with_kvcache/dispatch.h"
 
@@ -111,8 +110,6 @@ class Operator<FlashAttnWithKvcache, Device::Type::kIluvatar, 9>
            v_cache.stride(2) == 256;
   }
 
-  bool capture_safe() const override { return !has_block_table_; }
-
   void operator()(const Tensor q, Tensor k_cache, Tensor v_cache,
                   const std::optional<Tensor> k, const std::optional<Tensor> v,
                   const std::optional<Tensor> rotary_cos,
@@ -138,13 +135,8 @@ class Operator<FlashAttnWithKvcache, Device::Type::kIluvatar, 9>
       throw std::invalid_argument("Invalid Iluvatar attention invocation");
     }
     if (block_table) {
-      const auto [lengths, pages] =
-          iluvatar::read_indices(stream_, *cache_seqlens, *block_table);
-      const auto pitch = block_table->size(1);
-      const auto bound = FlashAttnWithKvcacheConfig::BoundFrom(config);
-      for (std::size_t i = 0; i < lengths.size(); ++i) {
-        iluvatar::check_pages(pages.data() + i * pitch, pitch, k_cache.size(0),
-                              lengths[i], bound);
+      if (!block_table->data() || !cache_seqlens->data()) {
+        throw std::invalid_argument("Invalid Iluvatar attention invocation");
       }
       if (!iluvatar::sme_aligned(k_cache, v_cache)) {
         return iluvatar::launch_native<FlashAttnWithKvcache>(

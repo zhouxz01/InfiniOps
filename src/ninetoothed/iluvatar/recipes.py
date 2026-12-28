@@ -66,6 +66,7 @@ def _decode_split_hd256_d128_body(
     cols = ntl.arange(0, 16)
 
     length = ntl.load(cache_seqlens.source.data_ptr() + batch_idx).to(ntl.int64)
+    length = ntl.maximum(0, ntl.minimum(length, table_pitch * 256))
     q_head_idx = kv_head * group_ratio + safe_rows
     q_base = query.source.data_ptr() + batch_idx * q_s0 + q_head_idx[:, None] * q_s2
     q0 = ntl.load(q_base + d128[None, :], row_mask[:, None], 0.0)
@@ -81,9 +82,12 @@ def _decode_split_hd256_d128_body(
     for step in range(0, steps):
         tile_idx = split + step * num_splits
         pos = tile_idx * 16
-        page_id = ntl.load(
-            block_table.source.data_ptr() + batch_idx * table_pitch + pos // 256
+        page_idx = ntl.minimum(pos // 256, ntl.maximum(0, table_pitch - 1))
+        raw_page_id = ntl.load(
+            block_table.source.data_ptr() + batch_idx * table_pitch + page_idx
         ).to(ntl.int64)
+        page_ok = raw_page_id >= 0
+        page_id = ntl.maximum(0, raw_page_id)
         in_page = pos % 256
         k_base = (
             k_cache.source.data_ptr()
@@ -104,7 +108,7 @@ def _decode_split_hd256_d128_body(
             ntl.dot(q0, ntl.transpose(k0)) + ntl.dot(q1, ntl.transpose(k1))
         ) * scale
 
-        valid = (pos + cols[None, :]) < length
+        valid = page_ok & ((pos + cols[None, :]) < length)
         score = ntl.where(valid, score, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -116,7 +120,7 @@ def _decode_split_hd256_d128_body(
         p_cast = prob.to(query.dtype)
         v0 = ntl.load(v_base + d128[None, :])
         v1 = ntl.load(v_base + 128 + d128[None, :])
-        valid_v = pos + cols[:, None] < length
+        valid_v = page_ok & ((pos + cols[:, None]) < length)
         v0 = ntl.where(valid_v, v0, 0.0).to(query.dtype)
         v1 = ntl.where(valid_v, v1, 0.0).to(query.dtype)
         acc0 = acc0 * alpha[:, None] + ntl.dot(p_cast, v0)
@@ -345,13 +349,19 @@ def prefill_hd256_d128_app(
     for req_idx in range(first_req, last_req + 1):
         req_q_start = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx)
         req_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx + 1)
-        req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(
+        raw_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(
             ntl.int64
-        ) - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx)
+        ) - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx).to(ntl.int64)
+        req_k_len = ntl.maximum(0, ntl.minimum(raw_k_len, table_pitch * 256))
+        max_page = ntl.minimum(
+            ntl.maximum(0, (req_k_len - 1) // 256), ntl.maximum(0, table_pitch - 1)
+        )
         limit = ntl.minimum(
             req_k_len, ntl.maximum(0, req_k_len + q_end_row - req_q_end + 1)
         )
-        tiles = ntl.where(req_q_start < req_q_end, (limit + 31) // 32, 0)
+        tiles = ntl.where(
+            (req_q_start < req_q_end) & (req_k_len > 0), (limit + 31) // 32, 0
+        )
         # Use distinct SSA loop carriers for the request and tile loops.
         local_acc0 = acc0
         local_acc1 = acc1
@@ -359,9 +369,12 @@ def prefill_hd256_d128_app(
         local_running_sum = running_sum
         for tile in range(0, ntl.minimum(tiles, max_tiles)):
             kv_pos = tile * 32
-            page_id = ntl.load(
-                block_table.source.data_ptr() + req_idx * table_pitch + kv_pos // 256
+            page_idx = ntl.minimum(kv_pos // 256, max_page)
+            raw_page_id = ntl.load(
+                block_table.source.data_ptr() + req_idx * table_pitch + page_idx
             ).to(ntl.int64)
+            page_ok = raw_page_id >= 0
+            page_id = ntl.maximum(0, raw_page_id)
             in_page = kv_pos % 256
 
             k_base = (
@@ -384,7 +397,8 @@ def prefill_hd256_d128_app(
             ) * scale
 
             valid = (
-                (q_rows[:, None] >= req_q_start)
+                page_ok
+                & (q_rows[:, None] >= req_q_start)
                 & (q_rows[:, None] < req_q_end)
                 & (kv_pos + kv_cols[None, :] < req_k_len)
                 & (kv_pos + kv_cols[None, :] <= req_k_len + q_rows[:, None] - req_q_end)
@@ -401,7 +415,7 @@ def prefill_hd256_d128_app(
             p_cast = probs.to(query.dtype)
             v0 = ntl.load(v_base + d128[None, :])
             v1 = ntl.load(v_base + 128 + d128[None, :])
-            valid_v = kv_pos + kv_cols[:, None] < req_k_len
+            valid_v = page_ok & (kv_pos + kv_cols[:, None] < req_k_len)
             v0 = ntl.where(valid_v, v0, 0.0).to(query.dtype)
             v1 = ntl.where(valid_v, v1, 0.0).to(query.dtype)
             local_acc0 = local_acc0 * rescale[:, None] + ntl.dot(p_cast, v0)
@@ -413,7 +427,7 @@ def prefill_hd256_d128_app(
         running_max = local_running_max
         running_sum = local_running_sum
 
-    inv_sum = 1.0 / ntl.maximum(running_sum, 1e-20)
+    inv_sum = ntl.where(running_sum > 0.0, 1.0 / ntl.maximum(running_sum, 1e-20), 0.0)
     o_base = out.source.data_ptr() + q_rows[:, None] * o_s0 + head_idx * o_s1
     ntl.store(
         o_base + d128[None, :],
@@ -424,6 +438,62 @@ def prefill_hd256_d128_app(
         o_base + 128 + d128[None, :],
         (acc1 * inv_sum[:, None]).to(out.dtype),
         q_mask[:, None],
+    )
+
+
+def recurrent_gdr_dv8_layout(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    state,
+    init_idx,
+    final_idx,
+    out,
+    hv,
+    group_ratio,
+    q_s0,
+    q_s2,
+    k_s0,
+    k_s2,
+    v_s0,
+    v_s2,
+    g_s0,
+    g_s2,
+    b_s0,
+    b_s2,
+    o_s0,
+    o_s2,
+    use_l2norm,
+    pool_size,
+):
+    return (
+        q.tile((1,)),
+        k.tile((1,)),
+        v.tile((1,)),
+        g.tile((1,)),
+        beta.tile((1,)),
+        state.tile((1,)),
+        init_idx.tile((1,)),
+        final_idx.tile((1,)),
+        out.tile((1,)),
+        hv,
+        group_ratio,
+        q_s0,
+        q_s2,
+        k_s0,
+        k_s2,
+        v_s0,
+        v_s2,
+        g_s0,
+        g_s2,
+        b_s0,
+        b_s2,
+        o_s0,
+        o_s2,
+        use_l2norm,
+        pool_size,
     )
 
 
@@ -452,6 +522,7 @@ def recurrent_gdr_dv8_app(
     o_s0,
     o_s2,
     use_l2norm,
+    pool_size,
 ):
     pid = ntl.program_id(0)
     dv_blk = pid % 16
@@ -464,44 +535,57 @@ def recurrent_gdr_dv8_app(
     dv_local = ntl.arange(0, 8)
     dv = dv_blk * 8 + dv_local
 
-    q_vec = ntl.load(q.source.data_ptr() + (req * q_s0 + head_k * q_s2) + dk).to(
-        ntl.float32
-    )
-    k_vec = ntl.load(k.source.data_ptr() + (req * k_s0 + head_k * k_s2) + dk).to(
-        ntl.float32
-    )
-    if use_l2norm != 0:
-        q_vec = q_vec * ntl.rsqrt(ntl.sum(q_vec * q_vec, 0) + 1e-6)
-        k_vec = k_vec * ntl.rsqrt(ntl.sum(k_vec * k_vec, 0) + 1e-6)
-    q_vec = q_vec * 0.08838834764831845
-
-    v_tile = ntl.load(v.source.data_ptr() + (req * v_s0 + head_v * v_s2) + dv).to(
-        ntl.float32
-    )
-    g_val = ntl.load(g.source.data_ptr() + req * g_s0 + head_v * g_s2).to(ntl.float32)
-    beta_val = ntl.load(beta.source.data_ptr() + req * b_s0 + head_v * b_s2).to(
-        ntl.float32
-    )
-
     rslot = ntl.load(init_idx.source.data_ptr() + req).to(ntl.int64)
     wslot = ntl.load(final_idx.source.data_ptr() + req).to(ntl.int64)
+    slot_ok = (rslot >= 0) & (rslot < pool_size) & (wslot >= 0) & (wslot < pool_size)
 
-    r_base = state.source.data_ptr() + ((rslot * hv + head_v) * 16384 + dv_blk * 1024)
-    w_base = state.source.data_ptr() + ((wslot * hv + head_v) * 16384 + dv_blk * 1024)
-    loc = dv_local[:, None] * 128 + dk[None, :]
+    if slot_ok:
+        q_vec = ntl.load(q.source.data_ptr() + (req * q_s0 + head_k * q_s2) + dk).to(
+            ntl.float32
+        )
+        k_vec = ntl.load(k.source.data_ptr() + (req * k_s0 + head_k * k_s2) + dk).to(
+            ntl.float32
+        )
+        if use_l2norm != 0:
+            q_vec = q_vec * ntl.rsqrt(ntl.sum(q_vec * q_vec, 0) + 1e-6)
+            k_vec = k_vec * ntl.rsqrt(ntl.sum(k_vec * k_vec, 0) + 1e-6)
+        q_vec = q_vec * 0.08838834764831845
 
-    s_tile = ntl.load(r_base + loc).to(ntl.float32)
-    s_tile = s_tile * ntl.exp(g_val)
-    sk = ntl.sum(s_tile * k_vec[None, :], 1)
-    v_new = beta_val * (v_tile - sk)
-    s_tile = s_tile + v_new[:, None] * k_vec[None, :]
-    ntl.store(w_base + loc, s_tile.to(state.dtype))
+        v_tile = ntl.load(v.source.data_ptr() + (req * v_s0 + head_v * v_s2) + dv).to(
+            ntl.float32
+        )
+        g_val = ntl.load(g.source.data_ptr() + req * g_s0 + head_v * g_s2).to(
+            ntl.float32
+        )
+        beta_val = ntl.load(beta.source.data_ptr() + req * b_s0 + head_v * b_s2).to(
+            ntl.float32
+        )
 
-    o_tile = ntl.sum(s_tile * q_vec[None, :], 1)
-    ntl.store(
-        out.source.data_ptr() + (req * o_s0 + head_v * o_s2) + dv,
-        o_tile.to(out.dtype),
-    )
+        r_base = state.source.data_ptr() + (
+            (rslot * hv + head_v) * 16384 + dv_blk * 1024
+        )
+        w_base = state.source.data_ptr() + (
+            (wslot * hv + head_v) * 16384 + dv_blk * 1024
+        )
+        loc = dv_local[:, None] * 128 + dk[None, :]
+
+        s_tile = ntl.load(r_base + loc).to(ntl.float32)
+        s_tile = s_tile * ntl.exp(g_val)
+        sk = ntl.sum(s_tile * k_vec[None, :], 1)
+        v_new = beta_val * (v_tile - sk)
+        s_tile = s_tile + v_new[:, None] * k_vec[None, :]
+        ntl.store(w_base + loc, s_tile.to(state.dtype))
+
+        o_tile = ntl.sum(s_tile * q_vec[None, :], 1)
+        ntl.store(
+            out.source.data_ptr() + (req * o_s0 + head_v * o_s2) + dv,
+            o_tile.to(out.dtype),
+        )
+    else:
+        ntl.store(
+            out.source.data_ptr() + (req * o_s0 + head_v * o_s2) + dv,
+            ntl.zeros((8,), dtype=ntl.float32).to(out.dtype),
+        )
 
 
 def rms_norm_256_3d_layout(
@@ -658,7 +742,9 @@ def transform_iluvatar_specs(specs, prefix: str, dtypes) -> list[KernelSpec]:
                 out.append(
                     replace(
                         spec,
+                        layout=recurrent_gdr_dv8_layout,
                         application=recurrent_gdr_dv8_app,
+                        tensors=(*spec.tensors, _s64()),
                         num_warps=1,
                         num_stages=1,
                     )
