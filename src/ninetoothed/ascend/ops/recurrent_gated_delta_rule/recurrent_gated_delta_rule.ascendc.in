@@ -16,9 +16,9 @@ extern "C" __global__ __aicore__ void nt_ascend_recurrent_gdr_@TAG@_kernel(
     GM_ADDR final_state_gm, int64_t batch_size, int64_t pool_size, int64_t hv,
     int64_t group_ratio, int64_t q_s0, int64_t q_s2, int64_t k_s0, int64_t k_s2,
     int64_t v_s0, int64_t v_s2, int64_t g_s0, int64_t g_s2, int64_t b_s0,
-    int64_t o_s0, int64_t o_s2, int32_t use_l2norm, int32_t has_init_idx,
-    int32_t init_is_i32, int32_t has_final_idx, int32_t final_is_i32,
-    int32_t use_final_tensor) {
+    int64_t b_s2, int64_t o_s0, int64_t o_s2, int32_t use_l2norm,
+    int32_t has_init_idx, int32_t init_is_i32, int32_t has_final_idx,
+    int32_t final_is_i32, int32_t use_final_tensor) {
   constexpr int32_t DK = 128;
   constexpr int32_t DV_TILE = 32;
   constexpr float Q_SCALE = 0.08838834764831845f;
