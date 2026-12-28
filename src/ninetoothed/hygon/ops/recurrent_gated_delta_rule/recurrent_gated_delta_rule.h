@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -29,60 +30,19 @@ struct HygonRecurrentGatedDeltaRuleBackend {
       ::ninetoothed::hygon::nt_hygon_recurrent_gdr_fp16;
 };
 
-inline bool hygon_gdr_non_overlapping_4d(const Tensor& out) {
-  if (out.ndim() != 4 || out.strides().size() != 4) {
-    return false;
-  }
-  const int64_t b = triton_aot::dim(out, 0);
-  const int64_t hv = triton_aot::dim(out, 2);
-  const int64_t d = triton_aot::dim(out, 3);
-  if (b <= 0 || hv <= 0 || d <= 0 || out.strides()[3] != 1 ||
-      out.strides()[2] < 0 || out.strides()[0] < 0) {
-    return false;
-  }
-  if (hv > 1 && out.strides()[2] < d) {
-    return false;
-  }
-  if (b > 1) {
-    int64_t head_span = d;
-    if (hv > 1) {
-      const int64_t s2 = out.strides()[2];
-      if (hv - 1 > (std::numeric_limits<int64_t>::max() - d) / s2) {
-        return false;
-      }
-      head_span = (hv - 1) * s2 + d;
-    }
-    if (out.strides()[0] < head_span) {
+inline bool hygon_gdr_decode_span(const Tensor& t, int64_t& span,
+                                  bool disjoint = false) {
+  span = t.ndim() == 4 ? triton_aot::dim(t, 3) : 1;
+  for (const int axis : {2, 0}) {
+    const int64_t extent = triton_aot::dim(t, axis);
+    const int64_t stride = t.stride(axis);
+    if (stride < 0 || (disjoint && extent > 1 && stride < span) ||
+        (stride > 0 &&
+         extent - 1 > (std::numeric_limits<int64_t>::max() - span) / stride)) {
       return false;
     }
+    span += (extent - 1) * stride;
   }
-  return true;
-}
-
-inline bool hygon_gdr_out_span_bytes(const Tensor& out, std::size_t& o_bytes) {
-  const int64_t b = triton_aot::dim(out, 0);
-  const int64_t hv = triton_aot::dim(out, 2);
-  const int64_t d = triton_aot::dim(out, 3);
-  int64_t span = d;
-  if (hv > 1) {
-    const int64_t s2 = out.strides()[2];
-    if (s2 < 0 || hv - 1 > (std::numeric_limits<int64_t>::max() - span) / s2) {
-      return false;
-    }
-    span += (hv - 1) * s2;
-  }
-  if (b > 1) {
-    const int64_t s0 = out.strides()[0];
-    if (s0 < 0 || b - 1 > (std::numeric_limits<int64_t>::max() - span) / s0) {
-      return false;
-    }
-    span += (b - 1) * s0;
-  }
-  if (static_cast<std::size_t>(span) >
-      std::numeric_limits<std::size_t>::max() / 2) {
-    return false;
-  }
-  o_bytes = static_cast<std::size_t>(span) * 2;
   return true;
 }
 
@@ -90,6 +50,11 @@ inline bool hygon_gdr_disjoint_range(const void* a_ptr, std::size_t a_bytes,
                                      const void* b_ptr, std::size_t b_bytes) {
   const auto a = reinterpret_cast<std::uintptr_t>(a_ptr);
   const auto b = reinterpret_cast<std::uintptr_t>(b_ptr);
+  constexpr auto kMaxAddress = std::numeric_limits<std::uintptr_t>::max();
+  if ((a && a_bytes && a_bytes - 1 > kMaxAddress - a) ||
+      (b && b_bytes && b_bytes - 1 > kMaxAddress - b)) {
+    return false;
+  }
   if (!a || !b || !a_bytes || !b_bytes) {
     return true;
   }
@@ -98,19 +63,22 @@ inline bool hygon_gdr_disjoint_range(const void* a_ptr, std::size_t a_bytes,
 
 inline bool hygon_gdr_disjoint_outputs(const Tensor& state, const Tensor& out,
                                        const Tensor& init_idx,
-                                       const Tensor& final_idx) {
-  if (state.numel() > std::numeric_limits<std::size_t>::max() / 2) {
-    return false;
-  }
-  std::size_t o_bytes = 0;
-  if (!hygon_gdr_out_span_bytes(out, o_bytes)) {
+                                       const Tensor& final_idx,
+                                       uint64_t state_elements) {
+  constexpr auto kMaxBytes = std::numeric_limits<std::size_t>::max();
+  int64_t out_span = 0;
+  if (!hygon_gdr_decode_span(out, out_span, true) ||
+      static_cast<uint64_t>(out_span) > kMaxBytes / out.element_size() ||
+      state_elements > kMaxBytes / state.element_size()) {
     return false;
   }
   const std::size_t b_req = init_idx.numel();
-  if (b_req > std::numeric_limits<std::size_t>::max() / sizeof(int32_t)) {
+  if (b_req > kMaxBytes / sizeof(int32_t)) {
     return false;
   }
-  const std::size_t s_bytes = state.numel() * 2;
+  const std::size_t o_bytes =
+      static_cast<std::size_t>(out_span) * out.element_size();
+  const std::size_t s_bytes = state_elements * state.element_size();
   const std::size_t idx_bytes = b_req * sizeof(int32_t);
   return hygon_gdr_disjoint_range(state.data(), s_bytes, out.data(), o_bytes) &&
          hygon_gdr_disjoint_range(state.data(), s_bytes, init_idx.data(),
@@ -203,10 +171,7 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kHygon, 9>
     if (q.strides().size() != 4 || k.strides().size() != 4 ||
         v.strides().size() != 4 || g.strides().size() != 3 ||
         beta.strides().size() != 3 || out.strides().size() != 4 ||
-        q.strides()[0] < 0 || q.strides()[2] < 0 || k.strides()[0] < 0 ||
-        k.strides()[2] < 0 || v.strides()[0] < 0 || v.strides()[2] < 0 ||
-        g.strides()[0] < 0 || g.strides()[2] < 0 || beta.strides()[0] < 0 ||
-        beta.strides()[2] < 0) {
+        initial_state.strides().size() != 4) {
       return false;
     }
     if (!initial_state_indices || !final_state_indices ||
@@ -222,15 +187,23 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kHygon, 9>
     if (b_req > kMaxGrid / 8ULL || hv > (kMaxGrid / 8ULL) / b_req) {
       return false;
     }
+    uint64_t state_elements = 1;
+    for (const auto extent : initial_state.shape()) {
+      if (extent == 0 || extent > kMaxI64 / state_elements) return false;
+      state_elements *= extent;
+    }
     if (!RecurrentGatedDeltaRuleDispatch::supports(
             q, k, v, g, beta, initial_state, initial_state_indices,
             final_state_indices, out, final_state, use_qk_l2norm)) {
       return false;
     }
-    return detail::hygon_gdr_non_overlapping_4d(out) &&
-           detail::hygon_gdr_disjoint_outputs(initial_state, out,
-                                              *initial_state_indices,
-                                              *final_state_indices);
+    int64_t span = 0;
+    for (const Tensor* t : {&q, &k, &v, &g, &beta}) {
+      if (!detail::hygon_gdr_decode_span(*t, span)) return false;
+    }
+    return detail::hygon_gdr_disjoint_outputs(
+        initial_state, out, *initial_state_indices, *final_state_indices,
+        state_elements);
   }
 
   void operator()(const Tensor q, const Tensor k, const Tensor v,

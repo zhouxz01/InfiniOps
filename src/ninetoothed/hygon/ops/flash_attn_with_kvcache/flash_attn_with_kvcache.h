@@ -116,29 +116,33 @@ class Operator<FlashAttnWithKvcache, Device::Type::kHygon, 9>
     }
     const int64_t batch = triton_aot::dim(out, 0);
     const int64_t num_heads = triton_aot::dim(out, 2);
-    if (num_heads > 1 && out.stride(2) < 256) {
-      return false;
-    }
-    if (batch > 1) {
-      int64_t head_span = 256;
-      if (num_heads > 1) {
-        const int64_t stride2 = out.stride(2);
-        if (num_heads - 1 >
-            (std::numeric_limits<int64_t>::max() - 256) / stride2) {
-          return false;
-        }
-        head_span = (num_heads - 1) * stride2 + 256;
-      }
-      if (out.stride(0) < head_span) {
-        return false;
-      }
-    }
     if (!FlashAttnWithKvcacheDispatch::supports(
             config, q, k_cache, v_cache, k, v, rotary_cos, rotary_sin,
             cache_seqlens, cache_batch_idx, cache_leftpad, block_table,
             alibi_slopes, softmax_scale, causal, window_size, softcap,
             rotary_interleaved, num_splits, return_softmax_lse, out,
             softmax_lse)) {
+      return false;
+    }
+    const auto span_fits = [](const Tensor& t, bool disjoint) {
+      int64_t span = 256;
+      for (int axis = 2; axis >= 0; --axis) {
+        const int64_t extent = triton_aot::dim(t, axis);
+        if (extent == 1) continue;
+        const int64_t stride = t.stride(axis);
+        if ((disjoint && stride < span) ||
+            (stride > 0 &&
+             extent - 1 >
+                 (std::numeric_limits<int64_t>::max() - span) / stride)) {
+          return false;
+        }
+        span += (extent - 1) * stride;
+      }
+      return true;
+    };
+    if (!span_fits(out, true) || !span_fits(q, false) ||
+        !span_fits(k_cache, false) || !span_fits(v_cache, false) ||
+        out.size(0) > kMaxI64 / block_table->size(1)) {
       return false;
     }
     const int64_t num_kv_heads = triton_aot::dim(k_cache, 2);
