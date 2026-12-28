@@ -36,9 +36,16 @@ class RecurrentGatedDeltaRuleDispatch : public RecurrentGatedDeltaRule {
     }
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || out.ndim() != 4 ||
         g.ndim() != 3 || beta.ndim() != 3 || initial_state.ndim() != 4 ||
-        q.size(1) != 1 || q.size(3) != 128 || k.size(3) != 128 ||
+        q.size(1) != 1 || q.size(2) == 0 || v.size(2) == 0 ||
+        k.shape() != q.shape() || v.size(0) != q.size(0) ||
+        v.size(1) != q.size(1) || out.shape() != v.shape() ||
+        g.shape() != Tensor::Shape{q.size(0), q.size(1), v.size(2)} ||
+        beta.shape() != g.shape() || q.size(3) != 128 || k.size(3) != 128 ||
         v.size(3) != 128 || out.size(3) != 128 ||
-        initial_state.size(2) != 128 || initial_state.size(3) != 128 ||
+        initial_state.size(1) != v.size(2) || initial_state.size(2) != 128 ||
+        initial_state.size(3) != 128 ||
+        initial_state_indices->shape() != Tensor::Shape{q.size(0)} ||
+        final_state_indices->shape() != Tensor::Shape{q.size(0)} ||
         !initial_state.IsContiguous() || v.size(2) % q.size(2) != 0) {
       return false;
     }
@@ -59,6 +66,7 @@ class RecurrentGatedDeltaRuleDispatch : public RecurrentGatedDeltaRule {
     using Arg = TritonArg<View>;
 
     const int64_t b_req = dim(q, 0);
+    const int64_t pool_size = dim(initial_state, 0);
     const int64_t hk = dim(q, 2);
     const int64_t hv = dim(v, 2);
     const int64_t group_ratio = hv / hk;
@@ -103,7 +111,8 @@ class RecurrentGatedDeltaRuleDispatch : public RecurrentGatedDeltaRule {
                            Arg{&b_s2},
                            Arg{&o_s0},
                            Arg{&o_s2},
-                           Arg{&use_l2}});
+                           Arg{&use_l2},
+                           Arg{&pool_size}});
   }
 };
 

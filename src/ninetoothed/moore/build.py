@@ -82,7 +82,7 @@ MOORE_KERNEL_OVERRIDES = {
             "num_stages": 1,
             "extra_export_kwargs": {"en_wmma": True},
         }
-        for splits in (4, 8, 16)
+        for splits in (4, 16)
         for dtype in ("bf16", "fp16")
     },
     **{
@@ -160,6 +160,12 @@ def main(argv):
     from moore import chunk_gdr_split, moore_fast_ops
 
     def _transform(specs, prefix, dtypes):
+        specs = [
+            spec
+            for spec in specs
+            if "_decode_split_hd256_s8_" not in spec.name
+            and "_decode_merge_hd256_s8_" not in spec.name
+        ]
         specs = chunk_gdr_split.replace_inv_wu_specs(specs, prefix, dtypes)
         return moore_fast_ops.replace_moore_fast_specs(specs, prefix, dtypes)
 

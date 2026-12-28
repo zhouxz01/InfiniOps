@@ -34,7 +34,7 @@ def _sf32():
     return nt.Tensor(0, dtype=nt.float32)
 
 
-def decode_split_hd256_layout(
+def _decode_split_hd256_legacy_layout(
     query,
     k_cache,
     v_cache,
@@ -78,6 +78,52 @@ def decode_split_hd256_layout(
     )
 
 
+def decode_split_hd256_layout(
+    query,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    partial_out,
+    lse_out,
+    table_pitch,
+    num_heads,
+    num_kv_heads,
+    q_s0,
+    q_s2,
+    k_s0,
+    k_s1,
+    k_s2,
+    v_s0,
+    v_s1,
+    v_s2,
+    scale,
+    num_blocks,
+):
+    return (
+        query.tile((1,)),
+        k_cache.tile((1,)),
+        v_cache.tile((1,)),
+        block_table.tile((1,)),
+        cache_seqlens.tile((1,)),
+        partial_out.tile((1,)),
+        lse_out.tile((1,)),
+        table_pitch,
+        num_heads,
+        num_kv_heads,
+        q_s0,
+        q_s2,
+        k_s0,
+        k_s1,
+        k_s2,
+        v_s0,
+        v_s1,
+        v_s2,
+        scale,
+        num_blocks,
+    )
+
+
 def _decode_split_hd256_body(
     query,
     k_cache,
@@ -98,6 +144,7 @@ def _decode_split_hd256_body(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
     num_splits,
     num_splits_minus_1,
 ):
@@ -113,7 +160,8 @@ def _decode_split_hd256_body(
     d256 = ntl.arange(0, 256)
     cols = ntl.arange(0, 32)
 
-    length = ntl.load(cache_seqlens.source.data_ptr() + batch_idx)
+    raw_len = ntl.load(cache_seqlens.source.data_ptr() + batch_idx).to(ntl.int64)
+    length = ntl.minimum(ntl.maximum(raw_len, 0), table_pitch * 256)
     q_head_idx = kv_head * group_ratio + safe_rows
     q_tile = ntl.load(
         query.source.data_ptr()
@@ -133,21 +181,29 @@ def _decode_split_hd256_body(
     for step in range(0, steps):
         tile_idx = split + step * num_splits
         pos = tile_idx * 32
+        page_idx = ntl.minimum(pos // 256, table_pitch - 1)
         page_id = ntl.load(
-            block_table.source.data_ptr() + batch_idx * table_pitch + pos // 256
+            block_table.source.data_ptr() + batch_idx * table_pitch + page_idx
         ).to(ntl.int64)
+        page_ok = (page_id >= 0) & (page_id < num_blocks)
+        safe_page_id = ntl.where(page_ok, page_id, 0)
         in_page = pos % 256
-        k_base = page_id * k_s0 + in_page * k_s1 + kv_head * k_s2
-        v_base = page_id * v_s0 + in_page * v_s1 + kv_head * v_s2
+        k_base = safe_page_id * k_s0 + in_page * k_s1 + kv_head * k_s2
+        v_base = safe_page_id * v_s0 + in_page * v_s1 + kv_head * v_s2
 
+        col_ok = page_ok & ((pos + cols) < length)
         kt = ntl.load(
-            k_cache.source.data_ptr() + k_base + cols[None, :] * k_s1 + d256[:, None]
+            k_cache.source.data_ptr() + k_base + cols[None, :] * k_s1 + d256[:, None],
+            col_ok[None, :],
+            0.0,
         )
         val = ntl.load(
-            v_cache.source.data_ptr() + v_base + cols[:, None] * v_s1 + d256[None, :]
+            v_cache.source.data_ptr() + v_base + cols[:, None] * v_s1 + d256[None, :],
+            col_ok[:, None],
+            0.0,
         )
 
-        valid = (pos + cols[None, :]) < length
+        valid = col_ok[None, :]
         score = ntl.where(valid, ntl.dot(q_tile, kt) * scale, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -196,6 +252,7 @@ def decode_split_hd256_s4(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_body(
         query,
@@ -217,6 +274,7 @@ def decode_split_hd256_s4(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         4,
         3,
     )
@@ -242,6 +300,7 @@ def decode_split_hd256_s8(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_body(
         query,
@@ -263,6 +322,7 @@ def decode_split_hd256_s8(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         8,
         7,
     )
@@ -288,6 +348,7 @@ def decode_split_hd256_s16(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_body(
         query,
@@ -309,6 +370,7 @@ def decode_split_hd256_s16(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         16,
         15,
     )
@@ -607,27 +669,37 @@ _MERGE_APPS = {
 
 def kernel_specs(prefix: str, dtypes) -> list[KernelSpec]:
     """Return Split-KV paged decode (S=4/8/16, hd=256) and dense vision (hd<=128) specs."""
+    legacy_split_abi = prefix in ("nt_hygon", "nt_iluvatar")
+    split_layout = (
+        _decode_split_hd256_legacy_layout
+        if legacy_split_abi
+        else decode_split_hd256_layout
+    )
     specs = []
     for num_splits in (4, 8, 16):
         split_app = _SPLIT_APPS[num_splits]
         merge_app = _MERGE_APPS[num_splits]
         for nt_dtype, suffix in dtypes:
+            base_tensors = (
+                _t1(nt_dtype),
+                _t1(nt_dtype),
+                _t1(nt_dtype),
+                _t1(nt.int32),
+                _t1(nt.int32),
+                _t1(nt.float32),
+                _t1(nt.float32),
+                *(_s64() for _ in range(11)),
+                _sf32(),
+            )
+            split_tensors = (
+                base_tensors if legacy_split_abi else (*base_tensors, _s64())
+            )
             specs.append(
                 KernelSpec(
                     name=f"{prefix}_decode_split_hd256_s{num_splits}_{suffix}",
-                    layout=decode_split_hd256_layout,
+                    layout=split_layout,
                     application=split_app,
-                    tensors=(
-                        _t1(nt_dtype),
-                        _t1(nt_dtype),
-                        _t1(nt_dtype),
-                        _t1(nt.int32),
-                        _t1(nt.int32),
-                        _t1(nt.float32),
-                        _t1(nt.float32),
-                        *(_s64() for _ in range(11)),
-                        _sf32(),
-                    ),
+                    tensors=split_tensors,
                     num_warps=2,
                     num_stages=1,
                     aligned_inputs=(0, 1, 2, 5),

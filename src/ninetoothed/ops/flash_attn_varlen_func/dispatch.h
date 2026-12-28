@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -50,12 +51,14 @@ class FlashAttnVarlenFuncDispatch : public FlashAttnVarlenFunc {
     }
 
     const int64_t total = dim(q, 0);
+    const int64_t num_blocks = dim(k, 0);
     const int64_t num_heads = dim(q, 1);
     const int64_t num_kv_heads = dim(k, 2);
     const int64_t table_pitch = dim(*block_table, 1);
-    if (total < 1 || total > 65536 || num_heads < 1 || num_kv_heads < 1 ||
-        num_heads % num_kv_heads != 0 || table_pitch < 1 || max_seqlen_k <= 0 ||
-        max_seqlen_k > table_pitch * 256 ||
+    if (total < 1 || total > 65536 || num_blocks < 1 || num_heads < 1 ||
+        num_kv_heads < 1 || num_heads % num_kv_heads != 0 || table_pitch < 1 ||
+        table_pitch > std::numeric_limits<int64_t>::max() / 256 ||
+        max_seqlen_k <= 0 || max_seqlen_k > table_pitch * 256 ||
         block_table->size(0) + 1 != cu_seqlens_q.size(0)) {
       return false;
     }
@@ -87,6 +90,7 @@ class FlashAttnVarlenFuncDispatch : public FlashAttnVarlenFunc {
 
     const int64_t batch_size = dim(*block_table, 0);
     const int64_t table_pitch = dim(*block_table, 1);
+    const int64_t num_blocks = dim(k, 0);
     const int64_t total_tokens = dim(q, 0);
     const int64_t max_tiles = table_pitch * 8;
     const int64_t num_heads = dim(q, 1);
@@ -107,32 +111,62 @@ class FlashAttnVarlenFuncDispatch : public FlashAttnVarlenFunc {
     const uint64_t grid =
         static_cast<uint64_t>(num_heads) * div_up(total_tokens, 32);
 
-    launch_by_dtype<View>(Backend::kKernelBf16, Backend::kKernelFp16, q, grid,
-                          stream_,
-                          {ptr_arg<View>(q.data()),
-                           ptr_arg<View>(k.data()),
-                           ptr_arg<View>(v.data()),
-                           ptr_arg<View>(cu_seqlens_q.data()),
-                           ptr_arg<View>(cu_seqlens_k.data()),
-                           ptr_arg<View>(block_table->data()),
-                           ptr_arg<View>(out.data()),
-                           Arg{&batch_size},
-                           Arg{&table_pitch},
-                           Arg{&total_tokens},
-                           Arg{&max_tiles},
-                           Arg{&num_heads},
-                           Arg{&num_kv_heads},
-                           Arg{&q_s0},
-                           Arg{&q_s1},
-                           Arg{&k_s0},
-                           Arg{&k_s1},
-                           Arg{&k_s2},
-                           Arg{&v_s0},
-                           Arg{&v_s1},
-                           Arg{&v_s2},
-                           Arg{&o_s0},
-                           Arg{&o_s1},
-                           Arg{&scale}});
+    if constexpr (Backend::kDevice == Device::Type::kIluvatar) {
+      launch_by_dtype<View>(Backend::kKernelBf16, Backend::kKernelFp16, q, grid,
+                            stream_,
+                            {ptr_arg<View>(q.data()),
+                             ptr_arg<View>(k.data()),
+                             ptr_arg<View>(v.data()),
+                             ptr_arg<View>(cu_seqlens_q.data()),
+                             ptr_arg<View>(cu_seqlens_k.data()),
+                             ptr_arg<View>(block_table->data()),
+                             ptr_arg<View>(out.data()),
+                             Arg{&batch_size},
+                             Arg{&table_pitch},
+                             Arg{&total_tokens},
+                             Arg{&max_tiles},
+                             Arg{&num_heads},
+                             Arg{&num_kv_heads},
+                             Arg{&q_s0},
+                             Arg{&q_s1},
+                             Arg{&k_s0},
+                             Arg{&k_s1},
+                             Arg{&k_s2},
+                             Arg{&v_s0},
+                             Arg{&v_s1},
+                             Arg{&v_s2},
+                             Arg{&o_s0},
+                             Arg{&o_s1},
+                             Arg{&scale}});
+    } else {
+      launch_by_dtype<View>(Backend::kKernelBf16, Backend::kKernelFp16, q, grid,
+                            stream_,
+                            {ptr_arg<View>(q.data()),
+                             ptr_arg<View>(k.data()),
+                             ptr_arg<View>(v.data()),
+                             ptr_arg<View>(cu_seqlens_q.data()),
+                             ptr_arg<View>(cu_seqlens_k.data()),
+                             ptr_arg<View>(block_table->data()),
+                             ptr_arg<View>(out.data()),
+                             Arg{&batch_size},
+                             Arg{&table_pitch},
+                             Arg{&total_tokens},
+                             Arg{&max_tiles},
+                             Arg{&num_heads},
+                             Arg{&num_kv_heads},
+                             Arg{&q_s0},
+                             Arg{&q_s1},
+                             Arg{&k_s0},
+                             Arg{&k_s1},
+                             Arg{&k_s2},
+                             Arg{&v_s0},
+                             Arg{&v_s1},
+                             Arg{&v_s2},
+                             Arg{&o_s0},
+                             Arg{&o_s1},
+                             Arg{&scale},
+                             Arg{&num_blocks}});
+    }
   }
 };
 

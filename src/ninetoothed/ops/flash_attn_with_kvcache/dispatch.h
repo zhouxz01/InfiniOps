@@ -4,14 +4,26 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "base/flash_attn_with_kvcache.h"
 #include "ninetoothed/triton_views.hpp"
 
 namespace infini::ops::triton_aot {
+
+template <typename T, typename = void>
+struct HasSplit8Policy {
+  static constexpr bool kValue = false;
+};
+
+template <typename T>
+struct HasSplit8Policy<T, std::void_t<decltype(T::kSplit8Bf16)>> {
+  static constexpr bool kValue = true;
+};
 
 template <typename Backend>
 class FlashAttnWithKvcacheDispatch : public FlashAttnWithKvcache {
@@ -115,12 +127,14 @@ class FlashAttnWithKvcacheDispatch : public FlashAttnWithKvcache {
     }
 
     const int64_t batch = dim(q, 0);
+    const int64_t num_blocks = dim(k_cache, 0);
     const int64_t num_heads = dim(q, 2);
     const int64_t num_kv_heads = dim(k_cache, 2);
     const int64_t table_pitch = dim(*block_table, 1);
-    if (batch < 1 || q.size(1) != 1 || q.size(3) != 256 ||
+    if (batch < 1 || num_blocks < 1 || q.size(1) != 1 || q.size(3) != 256 ||
         k_cache.size(1) != 256 || k_cache.size(3) != 256 || num_heads < 1 ||
-        num_kv_heads < 1 || num_heads % num_kv_heads != 0 || table_pitch < 1) {
+        num_kv_heads < 1 || num_heads % num_kv_heads != 0 || table_pitch < 1 ||
+        table_pitch > std::numeric_limits<int64_t>::max() / 256) {
       return false;
     }
 
@@ -211,6 +225,7 @@ class FlashAttnWithKvcacheDispatch : public FlashAttnWithKvcache {
     }
 
     const int64_t batch = dim(q, 0);
+    const int64_t num_blocks = dim(k_cache, 0);
     const int64_t num_heads = dim(q, 2);
     const int64_t num_kv_heads = dim(k_cache, 2);
     const int64_t group_ratio = num_heads / num_kv_heads;
@@ -255,21 +270,48 @@ class FlashAttnWithKvcacheDispatch : public FlashAttnWithKvcache {
       split_fp16 = Backend::kSplit16Fp16;
       merge_bf16 = Backend::kMerge16Bf16;
       merge_fp16 = Backend::kMerge16Fp16;
-    } else if (split_count == 8) {
-      split_bf16 = Backend::kSplit8Bf16;
-      split_fp16 = Backend::kSplit8Fp16;
-      merge_bf16 = Backend::kMerge8Bf16;
-      merge_fp16 = Backend::kMerge8Fp16;
+    } else if constexpr (HasSplit8Policy<Backend>::kValue) {
+      if (split_count == 8) {
+        split_bf16 = Backend::kSplit8Bf16;
+        split_fp16 = Backend::kSplit8Fp16;
+        merge_bf16 = Backend::kMerge8Bf16;
+        merge_fp16 = Backend::kMerge8Fp16;
+      }
     }
 
-    launch_by_dtype<View>(
-        split_bf16, split_fp16, q, static_cast<uint64_t>(programs), stream_,
-        {ptr_arg<View>(q.data()), ptr_arg<View>(k_cache.data()),
-         ptr_arg<View>(v_cache.data()), ptr_arg<View>(block_table->data()),
-         ptr_arg<View>(cache_seqlens->data()), ptr_arg<View>(partial),
-         ptr_arg<View>(lse), Arg{&table_pitch}, Arg{&num_heads},
-         Arg{&num_kv_heads}, Arg{&q_s0}, Arg{&q_s2}, Arg{&k_s0}, Arg{&k_s1},
-         Arg{&k_s2}, Arg{&v_s0}, Arg{&v_s1}, Arg{&v_s2}, Arg{&scale}});
+    if constexpr (Backend::kDevice == Device::Type::kIluvatar) {
+      launch_by_dtype<View>(
+          split_bf16, split_fp16, q, static_cast<uint64_t>(programs), stream_,
+          {ptr_arg<View>(q.data()), ptr_arg<View>(k_cache.data()),
+           ptr_arg<View>(v_cache.data()), ptr_arg<View>(block_table->data()),
+           ptr_arg<View>(cache_seqlens->data()), ptr_arg<View>(partial),
+           ptr_arg<View>(lse), Arg{&table_pitch}, Arg{&num_heads},
+           Arg{&num_kv_heads}, Arg{&q_s0}, Arg{&q_s2}, Arg{&k_s0}, Arg{&k_s1},
+           Arg{&k_s2}, Arg{&v_s0}, Arg{&v_s1}, Arg{&v_s2}, Arg{&scale}});
+    } else {
+      launch_by_dtype<View>(split_bf16, split_fp16, q,
+                            static_cast<uint64_t>(programs), stream_,
+                            {ptr_arg<View>(q.data()),
+                             ptr_arg<View>(k_cache.data()),
+                             ptr_arg<View>(v_cache.data()),
+                             ptr_arg<View>(block_table->data()),
+                             ptr_arg<View>(cache_seqlens->data()),
+                             ptr_arg<View>(partial),
+                             ptr_arg<View>(lse),
+                             Arg{&table_pitch},
+                             Arg{&num_heads},
+                             Arg{&num_kv_heads},
+                             Arg{&q_s0},
+                             Arg{&q_s2},
+                             Arg{&k_s0},
+                             Arg{&k_s1},
+                             Arg{&k_s2},
+                             Arg{&v_s0},
+                             Arg{&v_s1},
+                             Arg{&v_s2},
+                             Arg{&scale},
+                             Arg{&num_blocks}});
+    }
 
     launch_by_dtype<View>(
         merge_bf16, merge_fp16, q, static_cast<uint64_t>(batch * num_heads),

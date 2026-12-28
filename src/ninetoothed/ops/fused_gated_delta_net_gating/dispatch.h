@@ -16,9 +16,14 @@ class FusedGatedDeltaNetGatingDispatch : public FusedGatedDeltaNetGating {
 
   bool capture_safe() const override { return true; }
 
-  static bool supports(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias, float,
-                       float, Tensor g, Tensor beta_output) {
-    return all_on_device(Backend::kDevice, a, b, A_log, dt_bias, g,
+  static bool supports(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias,
+                       float beta, float, Tensor g, Tensor beta_output) {
+    return a.ndim() == 3 && a.size(2) > 0 && b.shape() == a.shape() &&
+           g.shape() == a.shape() && beta_output.shape() == a.shape() &&
+           A_log.ndim() == 1 && dt_bias.ndim() == 1 &&
+           A_log.size(0) == a.size(2) && dt_bias.size(0) == a.size(2) &&
+           beta > 0.0f &&
+           all_on_device(Backend::kDevice, a, b, A_log, dt_bias, g,
                          beta_output) &&
            all_same_dtype(a, b, A_log, dt_bias) &&
            g.dtype() == DataType::kFloat32 &&

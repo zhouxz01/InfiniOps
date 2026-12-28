@@ -28,7 +28,7 @@ def _sf32():
     return nt.Tensor(0, dtype=nt.float32)
 
 
-def prefill_hd256_layout(
+def _prefill_hd256_legacy_layout(
     query,
     k_cache,
     v_cache,
@@ -82,6 +82,62 @@ def prefill_hd256_layout(
     )
 
 
+def prefill_hd256_layout(
+    query,
+    k_cache,
+    v_cache,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    block_table,
+    out,
+    batch_size,
+    table_pitch,
+    total_tokens,
+    max_tiles,
+    num_heads,
+    num_kv_heads,
+    q_s0,
+    q_s1,
+    k_s0,
+    k_s1,
+    k_s2,
+    v_s0,
+    v_s1,
+    v_s2,
+    o_s0,
+    o_s1,
+    scale,
+    num_blocks,
+):
+    return (
+        query.tile((1,)),
+        k_cache.tile((1,)),
+        v_cache.tile((1,)),
+        cu_seqlens_q.tile((1,)),
+        cu_seqlens_k.tile((1,)),
+        block_table.tile((1,)),
+        out.tile((1,)),
+        batch_size,
+        table_pitch,
+        total_tokens,
+        max_tiles,
+        num_heads,
+        num_kv_heads,
+        q_s0,
+        q_s1,
+        k_s0,
+        k_s1,
+        k_s2,
+        v_s0,
+        v_s1,
+        v_s2,
+        o_s0,
+        o_s1,
+        scale,
+        num_blocks,
+    )
+
+
 def prefill_hd256_app(
     query,
     k_cache,
@@ -107,6 +163,7 @@ def prefill_hd256_app(
     o_s0,
     o_s1,
     scale,
+    num_blocks,
 ):
     pid = ntl.program_id(0)
     num_q_chunks = (total_tokens + 31) // 32
@@ -123,11 +180,14 @@ def prefill_hd256_app(
         first_req = first_req + (q_start >= boundary).to(ntl.int32)
         last_req = last_req + (q_end_row >= boundary).to(ntl.int32)
 
-    last_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + last_req + 1) - ntl.load(
-        cu_seqlens_k.source.data_ptr() + last_req
-    )
+    raw_last_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + last_req + 1).to(
+        ntl.int64
+    ) - ntl.load(cu_seqlens_k.source.data_ptr() + last_req).to(ntl.int64)
+    last_k_len = ntl.minimum(ntl.maximum(raw_last_k_len, 0), table_pitch * 256)
     last_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + last_req + 1)
-    causal_k_limit = ntl.maximum(0, last_k_len + q_end_row - last_q_end + 1)
+    causal_k_limit = ntl.minimum(
+        last_k_len, ntl.maximum(0, last_k_len + q_end_row - last_q_end + 1)
+    )
 
     d256 = ntl.arange(0, 256)
     q_rows = q_start + ntl.arange(0, 32)
@@ -154,31 +214,46 @@ def prefill_hd256_app(
         kv_pos = (step % max_tiles) * 32
         req_q_start = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx)
         req_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx + 1)
-        req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1) - ntl.load(
-            cu_seqlens_k.source.data_ptr() + req_idx
-        )
-        max_page = ntl.maximum(0, (req_k_len - 1) // 256)
+        raw_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(
+            ntl.int64
+        ) - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx).to(ntl.int64)
+        req_k_len = ntl.minimum(ntl.maximum(raw_k_len, 0), table_pitch * 256)
+        page_idx = ntl.minimum(kv_pos // 256, table_pitch - 1)
+        req_has_kv = (req_k_len > 0) & (kv_pos < req_k_len)
         page_id = ntl.load(
-            block_table.source.data_ptr()
-            + req_idx * table_pitch
-            + ntl.minimum(kv_pos // 256, max_page)
+            block_table.source.data_ptr() + req_idx * table_pitch + page_idx,
+            req_has_kv,
+            -1,
         ).to(ntl.int64)
+        page_ok = req_has_kv & (page_id >= 0) & (page_id < num_blocks)
+        safe_page_id = ntl.where(page_ok, page_id, 0)
         in_page = kv_pos % 256
 
-        k_base = page_id * k_s0 + in_page * k_s1 + kv_head * k_s2
-        v_base = page_id * v_s0 + in_page * v_s1 + kv_head * v_s2
+        k_base = safe_page_id * k_s0 + in_page * k_s1 + kv_head * k_s2
+        v_base = safe_page_id * v_s0 + in_page * v_s1 + kv_head * v_s2
 
+        col_ok = page_ok & ((kv_pos + kv_cols) < req_k_len)
         k_tile_t = ntl.load(
-            k_cache.source.data_ptr() + k_base + kv_cols[None, :] * k_s1 + d256[:, None]
+            k_cache.source.data_ptr()
+            + k_base
+            + kv_cols[None, :] * k_s1
+            + d256[:, None],
+            col_ok[None, :],
+            0.0,
         )
         v_tile = ntl.load(
-            v_cache.source.data_ptr() + v_base + kv_cols[:, None] * v_s1 + d256[None, :]
+            v_cache.source.data_ptr()
+            + v_base
+            + kv_cols[:, None] * v_s1
+            + d256[None, :],
+            col_ok[:, None],
+            0.0,
         )
 
         valid = (
-            (q_rows[:, None] >= req_q_start)
+            col_ok[None, :]
+            & (q_rows[:, None] >= req_q_start)
             & (q_rows[:, None] < req_q_end)
-            & (kv_pos + kv_cols[None, :] < req_k_len)
             & (kv_pos + kv_cols[None, :] <= req_k_len + q_rows[:, None] - req_q_end)
         )
         scores = ntl.where(valid, ntl.dot(q_tile, k_tile_t) * scale, -1e20)
@@ -207,24 +282,28 @@ def prefill_hd256_app(
 
 def kernel_specs(prefix: str, dtypes) -> list[KernelSpec]:
     """Return BF16/FP16 paged causal GQA head_dim=256 prefill KernelSpecs."""
+    legacy_abi = prefix == "nt_iluvatar"
+    layout_fn = _prefill_hd256_legacy_layout if legacy_abi else prefill_hd256_layout
     specs = []
     for nt_dtype, suffix in dtypes:
+        base_tensors = (
+            _t1(nt_dtype),
+            _t1(nt_dtype),
+            _t1(nt_dtype),
+            _t1(nt.int32),
+            _t1(nt.int32),
+            _t1(nt.int32),
+            _t1(nt_dtype),
+            *(_s64() for _ in range(16)),
+            _sf32(),
+        )
+        spec_tensors = base_tensors if legacy_abi else (*base_tensors, _s64())
         specs.append(
             KernelSpec(
                 name=f"{prefix}_prefill_hd256_{suffix}",
-                layout=prefill_hd256_layout,
+                layout=layout_fn,
                 application=prefill_hd256_app,
-                tensors=(
-                    _t1(nt_dtype),
-                    _t1(nt_dtype),
-                    _t1(nt_dtype),
-                    _t1(nt.int32),
-                    _t1(nt.int32),
-                    _t1(nt.int32),
-                    _t1(nt_dtype),
-                    *(_s64() for _ in range(16)),
-                    _sf32(),
-                ),
+                tensors=spec_tensors,
                 num_warps=4,
                 num_stages=1,
                 aligned_inputs=(0, 1, 2, 6),

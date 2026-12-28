@@ -38,7 +38,11 @@ class Operator<FusedGatedDeltaNetGating, Device::Type::kAscend, 9>
         beta_output.dtype() != DataType::kFloat32) {
       return false;
     }
-    if (a.ndim() != 3 || a.size(2) == 0 || a.size(2) > 256) {
+    if (a.ndim() != 3 || a.size(2) == 0 || a.size(2) > 256 ||
+        b.shape() != a.shape() || g.shape() != a.shape() ||
+        beta_output.shape() != a.shape() || A_log.ndim() != 1 ||
+        dt_bias.ndim() != 1 || A_log.size(0) != a.size(2) ||
+        dt_bias.size(0) != a.size(2)) {
       return false;
     }
     if (!A_log.IsContiguous() || !dt_bias.IsContiguous() || !a.IsContiguous() ||

@@ -40,10 +40,15 @@ class ChunkGatedDeltaRuleDispatch : public ChunkGatedDeltaRule {
     }
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || out.ndim() != 4 ||
         g.ndim() != 3 || beta.ndim() != 3 || initial_state.ndim() != 4 ||
-        q.size(0) != 1 || q.size(3) != 128 || k.size(3) != 128 ||
+        q.size(0) != 1 || q.size(2) == 0 || v.size(2) == 0 ||
+        k.shape() != q.shape() || v.size(0) != q.size(0) ||
+        v.size(1) != q.size(1) || out.shape() != v.shape() ||
+        g.shape() != Tensor::Shape{q.size(0), q.size(1), v.size(2)} ||
+        beta.shape() != g.shape() || q.size(3) != 128 || k.size(3) != 128 ||
         v.size(3) != 128 || out.size(3) != 128 ||
-        initial_state.size(2) != 128 || initial_state.size(3) != 128 ||
-        !initial_state.IsContiguous() || v.size(2) % q.size(2) != 0) {
+        initial_state.size(1) != v.size(2) || initial_state.size(2) != 128 ||
+        initial_state.size(3) != 128 || !initial_state.IsContiguous() ||
+        v.size(2) % q.size(2) != 0) {
       return false;
     }
     auto valid_packed_4d = [](const Tensor& t) {

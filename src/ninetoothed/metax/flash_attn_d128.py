@@ -37,6 +37,7 @@ def _decode_split_hd256_d128_body(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
     num_splits,
     num_splits_minus_1,
 ):
@@ -52,7 +53,8 @@ def _decode_split_hd256_d128_body(
     d128 = ntl.arange(0, 128)
     cols = ntl.arange(0, 16)
 
-    length = ntl.load(cache_seqlens.source.data_ptr() + batch_idx)
+    raw_len = ntl.load(cache_seqlens.source.data_ptr() + batch_idx).to(ntl.int64)
+    length = ntl.minimum(ntl.maximum(raw_len, 0), table_pitch * 256)
     q_head_idx = kv_head * group_ratio + safe_rows
     q_base = query.source.data_ptr() + batch_idx * q_s0 + q_head_idx[:, None] * q_s2
     q0 = ntl.load(q_base + d128[None, :], row_mask[:, None], 0.0)
@@ -68,28 +70,33 @@ def _decode_split_hd256_d128_body(
     for step in range(0, steps):
         tile_idx = split + step * num_splits
         pos = tile_idx * 16
+        page_idx = ntl.minimum(pos // 256, table_pitch - 1)
         page_id = ntl.load(
-            block_table.source.data_ptr() + batch_idx * table_pitch + pos // 256
+            block_table.source.data_ptr() + batch_idx * table_pitch + page_idx
         ).to(ntl.int64)
+        page_ok = (page_id >= 0) & (page_id < num_blocks)
+        safe_page_id = ntl.where(page_ok, page_id, 0)
         in_page = pos % 256
         k_base = (
             k_cache.source.data_ptr()
-            + page_id * k_s0
+            + safe_page_id * k_s0
             + (in_page + cols[:, None]) * k_s1
             + kv_head * k_s2
         )
         v_base = (
             v_cache.source.data_ptr()
-            + page_id * v_s0
+            + safe_page_id * v_s0
             + (in_page + cols[:, None]) * v_s1
             + kv_head * v_s2
         )
+        col_ok = page_ok & ((pos + cols) < length)
+        kv_mask = col_ok[:, None]
 
-        k0 = ntl.load(k_base + d128[None, :])
-        k1 = ntl.load(k_base + 128 + d128[None, :])
+        k0 = ntl.load(k_base + d128[None, :], kv_mask, 0.0)
+        k1 = ntl.load(k_base + 128 + d128[None, :], kv_mask, 0.0)
         score = (ntl.dot(q0, ntl.trans(k0)) + ntl.dot(q1, ntl.trans(k1))) * scale
 
-        valid = (pos + cols[None, :]) < length
+        valid = col_ok[None, :]
         score = ntl.where(valid, score, -1e20)
         maximum = ntl.maximum(peak, ntl.max(score, 1))
         prob = ntl.where(
@@ -99,8 +106,8 @@ def _decode_split_hd256_d128_body(
         )
         alpha = ntl.exp2((peak - maximum) * 1.44269504089)
         p_cast = prob.to(query.dtype)
-        v0 = ntl.load(v_base + d128[None, :])
-        v1 = ntl.load(v_base + 128 + d128[None, :])
+        v0 = ntl.load(v_base + d128[None, :], kv_mask, 0.0)
+        v1 = ntl.load(v_base + 128 + d128[None, :], kv_mask, 0.0)
         acc0 = acc0 * alpha[:, None] + ntl.dot(p_cast, v0)
         acc1 = acc1 * alpha[:, None] + ntl.dot(p_cast, v1)
         den = den * alpha + ntl.sum(prob, 1)
@@ -150,6 +157,7 @@ def decode_split_hd256_s4_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -171,6 +179,7 @@ def decode_split_hd256_s4_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         4,
         3,
     )
@@ -196,6 +205,7 @@ def decode_split_hd256_s8_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -217,6 +227,7 @@ def decode_split_hd256_s8_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         8,
         7,
     )
@@ -242,6 +253,7 @@ def decode_split_hd256_s16_d128(
     v_s1,
     v_s2,
     scale,
+    num_blocks,
 ):
     _decode_split_hd256_d128_body(
         query,
@@ -263,6 +275,7 @@ def decode_split_hd256_s16_d128(
         v_s1,
         v_s2,
         scale,
+        num_blocks,
         16,
         15,
     )
@@ -279,6 +292,8 @@ def replace_decode_split_specs(specs, _prefix, _dtypes):
     """Replace shared decode_split_hd256 specs with C550 split-D128 BN=16."""
     out = []
     for spec in specs:
+        if "_vision_dense_hd128_" in spec.name:
+            continue
         replaced = False
         for splits, app in _APPS.items():
             for suffix in ("bf16", "fp16"):

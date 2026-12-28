@@ -88,8 +88,18 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
       return false;
     }
     const int64_t head_dim = static_cast<int64_t>(q.size(3));
-    if (q.size(0) > 16 || q.size(1) != 1 || head_dim <= 0 || head_dim > 256 ||
-        (head_dim % 16) != 0 || k_cache.shape() != v_cache.shape()) {
+    const int64_t num_blocks = static_cast<int64_t>(k_cache.size(0));
+    const int64_t page_size = static_cast<int64_t>(k_cache.size(1));
+    const int64_t num_kv_heads = static_cast<int64_t>(k_cache.size(2));
+    const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
+    if (q.size(0) == 0 || q.size(0) > 16 || q.size(1) != 1 || head_dim <= 0 ||
+        head_dim > 256 || (head_dim % 16) != 0 || num_blocks <= 0 ||
+        page_size <= 0 || num_kv_heads <= 0 || max_blocks <= 0 ||
+        k_cache.shape() != v_cache.shape()) {
+      return false;
+    }
+    const int64_t kv_page_stride = num_kv_heads * head_dim;
+    if (((kv_page_stride - head_dim) * 2) / 32 > 65535) {
       return false;
     }
     if (!k_cache.IsContiguous() || !v_cache.IsContiguous() ||
@@ -101,8 +111,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
       return false;
     }
     const int64_t bound = FlashAttnWithKvcacheConfig::BoundFrom(config);
-    const int64_t max_cap = static_cast<int64_t>(block_table->size(1)) *
-                            static_cast<int64_t>(k_cache.size(1));
+    const int64_t max_cap = max_blocks * page_size;
     if (bound > 0 && max_cap < bound) {
       return false;
     }
@@ -132,6 +141,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
     const int64_t num_heads = static_cast<int64_t>(q.size(2));
     const int64_t num_kv_heads = static_cast<int64_t>(k_cache.size(2));
     const int64_t head_dim = static_cast<int64_t>(q.size(3));
+    const int64_t num_blocks = static_cast<int64_t>(k_cache.size(0));
     const int64_t page_size = static_cast<int64_t>(k_cache.size(1));
     const int64_t max_blocks = static_cast<int64_t>(block_table->size(1));
     const int64_t bound =
@@ -189,9 +199,9 @@ class Operator<FlashAttnWithKvcache, Device::Type::kAscend, 9>
         reinterpret_cast<int64_t>(block_table->data()),
         reinterpret_cast<int64_t>(cache_seqlens->data()), partial_out_ptr,
         partial_ml_ptr, reinterpret_cast<int64_t>(out.data()), batch_size,
-        num_heads, num_kv_heads, head_dim, page_size, max_blocks, splits,
-        static_cast<int64_t>(q.stride(0)), static_cast<int64_t>(q.stride(2)),
-        static_cast<int64_t>(out.stride(0)),
+        num_heads, num_kv_heads, head_dim, page_size, max_blocks, num_blocks,
+        splits, static_cast<int64_t>(q.stride(0)),
+        static_cast<int64_t>(q.stride(2)), static_cast<int64_t>(out.stride(0)),
         static_cast<int64_t>(out.stride(2)), scale, stream);
     if (status != 0) {
       throw std::runtime_error(

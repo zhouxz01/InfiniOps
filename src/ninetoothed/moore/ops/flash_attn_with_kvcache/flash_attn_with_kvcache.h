@@ -19,10 +19,6 @@ struct MooreFlashAttnWithKvcacheBackend {
       ::ninetoothed::moore::nt_moore_decode_split_hd256_s4_bf16;
   static constexpr auto kSplit4Fp16 =
       ::ninetoothed::moore::nt_moore_decode_split_hd256_s4_fp16;
-  static constexpr auto kSplit8Bf16 =
-      ::ninetoothed::moore::nt_moore_decode_split_hd256_s8_bf16;
-  static constexpr auto kSplit8Fp16 =
-      ::ninetoothed::moore::nt_moore_decode_split_hd256_s8_fp16;
   static constexpr auto kSplit16Bf16 =
       ::ninetoothed::moore::nt_moore_decode_split_hd256_s16_bf16;
   static constexpr auto kSplit16Fp16 =
@@ -31,10 +27,6 @@ struct MooreFlashAttnWithKvcacheBackend {
       ::ninetoothed::moore::nt_moore_decode_merge_hd256_s4_bf16;
   static constexpr auto kMerge4Fp16 =
       ::ninetoothed::moore::nt_moore_decode_merge_hd256_s4_fp16;
-  static constexpr auto kMerge8Bf16 =
-      ::ninetoothed::moore::nt_moore_decode_merge_hd256_s8_bf16;
-  static constexpr auto kMerge8Fp16 =
-      ::ninetoothed::moore::nt_moore_decode_merge_hd256_s8_fp16;
   static constexpr auto kMerge16Bf16 =
       ::ninetoothed::moore::nt_moore_decode_merge_hd256_s16_bf16;
   static constexpr auto kMerge16Fp16 =

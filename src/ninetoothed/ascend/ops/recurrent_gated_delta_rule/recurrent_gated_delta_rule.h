@@ -45,7 +45,9 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kAscend, 9>
         initial_state.size(2) != 128 || initial_state.size(3) != 128) {
       return false;
     }
-    if (q.size(2) == 0 || v.size(2) % q.size(2) != 0) return false;
+    if (q.size(2) == 0 || v.size(2) == 0 || v.size(2) % q.size(2) != 0) {
+      return false;
+    }
     if (q.stride(3) != 1 || k.stride(3) != 1 || v.stride(3) != 1 ||
         out.stride(3) != 1 || !initial_state.IsContiguous()) {
       return false;
@@ -77,6 +79,7 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kAscend, 9>
                   std::optional<Tensor> final_state,
                   bool use_qk_l2norm) const override {
     const int64_t batch_size = static_cast<int64_t>(q.size(0));
+    const int64_t pool_size = static_cast<int64_t>(initial_state.size(0));
     const int64_t hk = static_cast<int64_t>(q.size(2));
     const int64_t hv = static_cast<int64_t>(v.size(2));
     if (batch_size == 0 || hv == 0) return;
@@ -99,7 +102,7 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kAscend, 9>
             : 0,
         reinterpret_cast<int64_t>(out.data()),
         final_state ? reinterpret_cast<int64_t>(final_state->data()) : 0,
-        batch_size, hv, hv / hk, static_cast<int64_t>(q.stride(0)),
+        batch_size, pool_size, hv, hv / hk, static_cast<int64_t>(q.stride(0)),
         static_cast<int64_t>(q.stride(2)), static_cast<int64_t>(k.stride(0)),
         static_cast<int64_t>(k.stride(2)), static_cast<int64_t>(v.stride(0)),
         static_cast<int64_t>(v.stride(2)), static_cast<int64_t>(g.stride(0)),
