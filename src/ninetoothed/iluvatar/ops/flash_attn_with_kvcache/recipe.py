@@ -12,7 +12,7 @@ def _split(q, k, v, tab, lens, pitch, q_pitch, part, lse, heads, splits):
     rows = ntl.arange(0, 16)
     cols = ntl.arange(0, 32)
     dims = ntl.arange(0, 128)
-    length = ntl.load(lens.source.data_ptr() + batch).to(ntl.int64)
+    length = ntl.maximum(0, ntl.load(lens.source.data_ptr() + batch).to(ntl.int64))
     query = ntl.load(
         q.source.data_ptr()
         + batch * q_pitch
@@ -22,32 +22,40 @@ def _split(q, k, v, tab, lens, pitch, q_pitch, part, lse, heads, splits):
     peak = ntl.full((16,), -1e20, dtype=ntl.float32)
     den = ntl.zeros((16,), dtype=ntl.float32)
     acc = ntl.zeros((16, 128), dtype=ntl.float32)
+    max_page_idx = ntl.maximum(0, pitch - 1)
+    max_len = pitch * 256
     tiles = (length + 31) // 32
     chunk = (tiles + splits - 1) // splits
     start = (pid % splits) * chunk
     for tile in range(start, ntl.minimum(start + chunk, tiles)):
-        physical = ntl.load(tab.source.data_ptr() + batch * pitch + tile // 8).to(
-            ntl.int64
+        pos = tile * 32
+        page_idx = ntl.minimum(pos // 256, max_page_idx)
+        page_id = ntl.maximum(
+            0,
+            ntl.load(tab.source.data_ptr() + batch * pitch + page_idx).to(ntl.int64),
         )
-        tokens = physical * 256 + (tile % 8) * 32 + cols
+        tokens = page_id * 256 + (pos % 256) + cols
         offsets = (tokens * heads + head) * 128
         kt = ntl.load(k.source.data_ptr() + offsets[None, :] + dims[:, None])
         values = ntl.load(v.source.data_ptr() + offsets[:, None] + dims[None, :])
-        valid = tile * 32 + cols < length
-        values = ntl.where(valid[:, None], values, 0.0).to(q.dtype)
+        token_pos = pos + cols
+        row_valid = (token_pos < length) & (token_pos < max_len)
+        values = ntl.where(row_valid[:, None], values, 0.0).to(q.dtype)
         scores = ntl.where(
-            valid[None, :], ntl.dot(query, kt) * 0.08838834764831845, -1e20
+            row_valid[None, :], ntl.dot(query, kt) * 0.08838834764831845, -1e20
         )
         maximum = ntl.maximum(peak, ntl.max(scores, 1))
         prob = ntl.where(
-            valid[None, :], ntl.exp2((scores - maximum[:, None]) * 1.44269504089), 0.0
+            row_valid[None, :],
+            ntl.exp2((scores - maximum[:, None]) * 1.44269504089),
+            0.0,
         )
         alpha = ntl.exp2((peak - maximum) * 1.44269504089)
         acc = acc * alpha[:, None] + ntl.dot(prob.to(q.dtype), values)
         den = den * alpha + ntl.sum(prob, 1)
         peak = maximum
     safe_den = ntl.maximum(den, 1e-20)
-    part = (acc / safe_den[:, None]).to(part.dtype)
+    part = ntl.where(den[:, None] > 0.0, acc / safe_den[:, None], 0.0).to(part.dtype)
     stats = ntl.where(den > 0.0, peak + ntl.log2(safe_den) * 0.6931471805599453, -1e20)
     lse = (stats[:, None] + ntl.zeros((16, 128), dtype=ntl.float32)).to(lse.dtype)
 

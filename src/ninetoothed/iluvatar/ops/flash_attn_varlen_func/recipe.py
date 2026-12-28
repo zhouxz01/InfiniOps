@@ -48,13 +48,22 @@ def _paged_prefill_body(
     running_sum = ntl.zeros((64,), dtype=ntl.float32)
     acc = ntl.zeros((64, 128), dtype=ntl.float32)
 
+    max_table_page = ntl.maximum(0, table_pitch - 1)
+    max_table_tiles = ntl.minimum(max_tiles, ntl.maximum(0, table_pitch) * 4)
+
     # Visit only live tiles. Empty requests between two rows have no valid page.
     for req_idx in range(first_req, last_req + 1):
         req_q_start = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx)
         req_q_end = ntl.load(cu_seqlens_q.source.data_ptr() + req_idx + 1)
-        req_k_len = ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(
-            ntl.int64
-        ) - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx)
+        req_k_len = ntl.maximum(
+            0,
+            ntl.load(cu_seqlens_k.source.data_ptr() + req_idx + 1).to(ntl.int64)
+            - ntl.load(cu_seqlens_k.source.data_ptr() + req_idx),
+        )
+        max_page = ntl.minimum(
+            ntl.maximum(0, (req_k_len - 1) // 256),
+            max_table_page,
+        )
         limit = ntl.minimum(
             req_k_len, ntl.maximum(0, req_k_len + q_end_row - req_q_end + 1)
         )
@@ -63,11 +72,16 @@ def _paged_prefill_body(
         local_acc = acc
         local_running_max = running_max
         local_running_sum = running_sum
-        for tile in range(0, ntl.minimum(tiles, max_tiles)):
+        for tile in range(0, ntl.minimum(tiles, max_table_tiles)):
             kv_pos = tile * 64
-            page_id = ntl.load(
-                block_table.source.data_ptr() + req_idx * table_pitch + kv_pos // 256
-            ).to(ntl.int64)
+            page_id = ntl.maximum(
+                0,
+                ntl.load(
+                    block_table.source.data_ptr()
+                    + req_idx * table_pitch
+                    + ntl.minimum(kv_pos // 256, max_page)
+                ).to(ntl.int64),
+            )
             kv_base = ((page_id * 256 + kv_pos % 256) * kv_heads + head_idx // 7) * 128
 
             k_tile_t = ntl.load(

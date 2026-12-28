@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "iluvatar_kernels.hpp"
-#include "ninetoothed/iluvatar/checked_indices.hpp"
 #include "ninetoothed/ops/flash_attn_with_kvcache/dispatch.h"
 
 namespace infini::ops {
@@ -147,18 +146,9 @@ class Operator<FlashAttnWithKvcache, Device::Type::kIluvatar, 9>
                   cache_seqlens, cache_batch_idx, cache_leftpad, block_table,
                   alibi_slopes, softmax_scale, causal, window_size, softcap,
                   rotary_interleaved, num_splits, return_softmax_lse, out,
-                  softmax_lse)) {
+                  softmax_lse) ||
+        (block_table && (!block_table->data() || !cache_seqlens->data()))) {
       throw std::invalid_argument("Invalid Iluvatar attention invocation");
-    }
-    if (block_table) {
-      const auto [lengths, pages] =
-          iluvatar::read_indices(stream_, *cache_seqlens, *block_table);
-      const auto pitch = block_table->size(1);
-      const auto bound = FlashAttnWithKvcacheConfig::BoundFrom(config);
-      for (std::size_t i = 0; i < lengths.size(); ++i) {
-        iluvatar::check_pages(pages.data() + i * pitch, pitch, k_cache.size(0),
-                              lengths[i], bound);
-      }
     }
     FlashAttnWithKvcacheDispatch::operator()(
         q, k_cache, v_cache, k, v, rotary_cos, rotary_sin, cache_seqlens,
