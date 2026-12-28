@@ -25,13 +25,24 @@ MOORE_OPS = (
 # cap num_warps <= 4 (<= 512 threads/block), enable WMMA on BF16/FP16 tl.dot
 # kernels, and size 256-elem elementwise blocks to 2 warps (256 threads).
 MOORE_KERNEL_OVERRIDES = {
+    # MTT S4000 MUSA Triton 3.1 `mthreads_wmma` `warpsPerCTA=[2, 2]` (num_warps=4)
+    # on 64x64x128 `chunk_gdr_kgram` has a transient race corrupting a 16x16
+    # quadrant (incl. quiet NaN 0x7fc00000); num_warps=2 selects 1D [2, 1].
+    **{
+        f"chunk_gdr_kgram_{dtype}": {
+            "num_warps": 2,
+            "num_stages": 1,
+            "extra_export_kwargs": {"en_wmma": True},
+        }
+        for dtype in ("bf16", "fp16")
+    },
     **{
         f"chunk_gdr_{stage}_{dtype}": {
             "num_warps": 4,
             "num_stages": 1,
             "extra_export_kwargs": {"en_wmma": True},
         }
-        for stage in ("kgram", "wu", "out")
+        for stage in ("wu", "out")
         for dtype in ("bf16", "fp16")
     },
     # 16x16 FP32 inverse uses 256 threads (2 warps) to match tile size exactly.
