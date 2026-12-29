@@ -1,18 +1,12 @@
 #ifndef INFINI_OPS_NINETOOTHED_HYGON_OPS_RECURRENT_GATED_DELTA_RULE_H_
 #define INFINI_OPS_NINETOOTHED_HYGON_OPS_RECURRENT_GATED_DELTA_RULE_H_
 
-#ifndef __HIP_PLATFORM_AMD__
-#define __HIP_PLATFORM_AMD__
-#endif
-#include <hip/hip_runtime_api.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <vector>
 
 #include "hygon_kernels.hpp"
 #include "ninetoothed/ops/recurrent_gated_delta_rule/dispatch.h"
@@ -91,50 +85,6 @@ inline bool hygon_gdr_disjoint_outputs(const Tensor& state, const Tensor& out,
                                   idx_bytes);
 }
 
-inline void hygon_gdr_check_slot_conflicts(void* stream, const Tensor& init_idx,
-                                           const Tensor& final_idx,
-                                           int64_t pool_size) {
-  const std::size_t n = init_idx.numel();
-  if (n <= 1) {
-    return;
-  }
-  const bool same_idx = init_idx.data() == final_idx.data();
-  std::vector<int32_t> reads(n);
-  std::vector<int32_t> writes(same_idx ? 0 : n);
-  const std::size_t bytes = n * sizeof(int32_t);
-  auto queue = static_cast<hipStream_t>(stream);
-  hipError_t copy_status = hipMemcpyAsync(reads.data(), init_idx.data(), bytes,
-                                          hipMemcpyDeviceToHost, queue);
-  if (!same_idx && copy_status == hipSuccess) {
-    copy_status = hipMemcpyAsync(writes.data(), final_idx.data(), bytes,
-                                 hipMemcpyDeviceToHost, queue);
-  }
-  const hipError_t sync_status = hipStreamSynchronize(queue);
-  if (sync_status != hipSuccess || copy_status != hipSuccess) {
-    throw std::runtime_error(
-        "Failed to read Hygon recurrent delta state indices");
-  }
-  const auto& write_slots = same_idx ? reads : writes;
-  auto is_valid = [&](int32_t slot) {
-    return slot >= 0 && static_cast<int64_t>(slot) < pool_size;
-  };
-  for (std::size_t i = 0; i < n; ++i) {
-    if (!is_valid(reads[i]) || !is_valid(write_slots[i])) {
-      continue;
-    }
-    for (std::size_t j = 0; j < i; ++j) {
-      if (!is_valid(reads[j]) || !is_valid(write_slots[j])) {
-        continue;
-      }
-      if (write_slots[i] == write_slots[j] || write_slots[i] == reads[j] ||
-          write_slots[j] == reads[i]) {
-        throw std::invalid_argument(
-            "Cross-request recurrent state write conflict");
-      }
-    }
-  }
-}
-
 }  // namespace detail
 
 template <>
@@ -145,7 +95,7 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kHygon, 9>
   using RecurrentGatedDeltaRuleDispatch::RecurrentGatedDeltaRuleDispatch;
   using RecurrentGatedDeltaRuleDispatch::operator();
 
-  bool capture_safe() const override { return B_ <= 1; }
+  bool capture_safe() const override { return true; }
 
   static bool supports(const Tensor q, const Tensor k, const Tensor v,
                        const Tensor g, const Tensor beta, Tensor initial_state,
@@ -222,8 +172,6 @@ class Operator<RecurrentGatedDeltaRule, Device::Type::kHygon, 9>
     }
 
     const int64_t pool_size = triton_aot::dim(initial_state, 0);
-    detail::hygon_gdr_check_slot_conflicts(stream_, *initial_state_indices,
-                                           *final_state_indices, pool_size);
 
     using View = ::ninetoothed::hygon::View;
     using Arg = triton_aot::TritonArg<View>;
